@@ -20,7 +20,9 @@ enum TerminalStatus {
     SelectTarget,
     SelectUser,
     Connect,
-    Terminate,
+    /// How the channel ends: the code is sent to the client before the
+    /// close — 0 when the user leaves, 1 when the selector fails.
+    Terminate(u32),
 }
 
 pub(crate) async fn shell_request<B>(
@@ -78,10 +80,12 @@ where
                     }
                 }
                 status = recv_status.recv() => {
-                    // `None` means the prompt task returned without sending a status, so
-                    // `send_status` dropped. Same hot-spin risk as the data branch, and
-                    // nobody else will close the channel, so do both.
+                    // `None` means the prompt task returned without sending a
+                    // status, so `send_status` dropped: the prompt failed, not
+                    // the user leaving. Same hot-spin risk as the data branch,
+                    // and nobody else will close the channel, so do both.
                     let Some(s) = status else {
+                        let _ = handle_status.exit_status_request(channel, 1).await;
                         if handle_status.close(channel).await.is_err() {
                             warn!("[{}] Fail to close channel", handler_id);
                         };
@@ -102,7 +106,7 @@ where
                             }
                             break;
                         }
-                        TerminalStatus::Terminate => {
+                        TerminalStatus::Terminate(status) => {
                             // Reedline's output reaches `recv_from_prompt` through
                             // `SenderWriter`, whose `send().await` only waits for
                             // buffering, not for this task to consume it. Both branches
@@ -116,6 +120,10 @@ where
                                     break;
                                 }
                             }
+                            // The status goes before the close, as every
+                            // application sends it — a channel closed without
+                            // one reads to the client as failure.
+                            let _ = handle_status.exit_status_request(channel, status).await;
                             if handle_status.close(channel).await.is_err() {
                                 warn!("[{}] Fail to close channel", handler_id);
                             };
@@ -203,7 +211,7 @@ where
                                 continue;
                             }
                             if p.as_str() == "quit" || p.as_str() == "exit" {
-                                status = TerminalStatus::Terminate;
+                                status = TerminalStatus::Terminate(0);
                                 continue;
                             }
                             if !target_commands.iter().any(|v| v == &p) {
@@ -216,7 +224,7 @@ where
                                         "[{}] Fail to send data to channel from prompt: {}",
                                         handler_id, e
                                     );
-                                    status = TerminalStatus::Terminate;
+                                    status = TerminalStatus::Terminate(1);
                                 };
                                 continue;
                             }
@@ -226,7 +234,7 @@ where
                         Ok(Signal::CtrlC(_buf)) => {
                             continue;
                         }
-                        Ok(Signal::CtrlD) => status = TerminalStatus::Terminate,
+                        Ok(Signal::CtrlD) => status = TerminalStatus::Terminate(0),
                         Ok(_) => unreachable!(),
                         Err(e) => {
                             warn!("[{}] Fail to get signal from prompt: {}", handler_id, e);
@@ -279,7 +287,7 @@ where
                                 continue;
                             }
                             if p.as_str() == "quit" || p.as_str() == "exit" {
-                                status = TerminalStatus::Terminate;
+                                status = TerminalStatus::Terminate(0);
                                 continue;
                             }
                             if !user_commands.iter().any(|v| v == &p) {
@@ -292,7 +300,7 @@ where
                                         "[{}] Fail to send data to channel from prompt: {}",
                                         handler_id, e
                                     );
-                                    status = TerminalStatus::Terminate;
+                                    status = TerminalStatus::Terminate(1);
                                 };
                                 continue;
                             }
@@ -319,7 +327,7 @@ where
                                 .len()
                                 == 1
                             {
-                                status = TerminalStatus::Terminate;
+                                status = TerminalStatus::Terminate(0);
                             }
                         }
                         Ok(_) => unreachable!(),
@@ -329,7 +337,7 @@ where
                         }
                     }
                 }
-                TerminalStatus::Terminate => {
+                TerminalStatus::Terminate(_) => {
                     if let Err(e) = send_status.send(status).await {
                         warn!("[{}] Fail to send status: {}", handler_id, e);
                     };
@@ -357,7 +365,7 @@ where
             Ok(t) => t,
             Err(e) => {
                 warn!("[{}] Fail to get target: {}", handler_id, e);
-                status = TerminalStatus::Terminate;
+                status = TerminalStatus::Terminate(1);
                 if let Err(e) = send_status.send(status).await {
                     warn!("[{}] Fail to send status: {}", handler_id, e);
                 };
@@ -372,7 +380,7 @@ where
             NextApplication::None
         };
         if app_sender.send((channel, next_app)).await.is_err() {
-            status = TerminalStatus::Terminate;
+            status = TerminalStatus::Terminate(1);
         }
         if let Err(e) = send_status.send(status).await {
             warn!("[{}] Fail to send status: {}", handler_id, e);
@@ -396,4 +404,272 @@ fn add_menu_keybindings(keybindings: &mut Keybindings) {
         KeyCode::BackTab,
         ReedlineEvent::MenuPrevious,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::Config;
+    use crate::database::Uuid;
+    use crate::database::common::InternalUuids;
+    use crate::database::entity::{casbin_name, casbin_rule, secret, target, target_secret};
+    use crate::database::fixture::{self, LUKA, PASSWORD};
+    use crate::database::models::{NamePtype, Ptype};
+    use crate::server::{BastionServer, HandlerBackend};
+    use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
+    use russh::{ChannelMsg, client as ru_client, server as ru_server};
+    use sea_orm::ActiveValue::Set;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A `p` rule: `user` may act `v2` on `v1` (a binding).
+    async fn policy(server: &BastionServer, admin: Uuid, v0: Uuid, v1: Uuid, v2: Uuid) {
+        server
+            .db_repository()
+            .create_casbin_rule(casbin_rule::ActiveModel {
+                id: Set(Uuid::now_v7()),
+                ptype: Set(Ptype::Policy),
+                v0: Set(v0),
+                v1: Set(v1),
+                v2: Set(v2),
+                v3: Set("{}".into()),
+                v4: Set(String::new()),
+                v5: Set(String::new()),
+                updated_by: Set(admin),
+                ..Default::default()
+            })
+            .await
+            .expect("insert policy");
+    }
+
+    /// Let `user` log in under the process-wide `InternalUuids`, which belong
+    /// to whichever server in the test binary was built first.
+    async fn grant_login(server: &BastionServer, f: &fixture::Fixture, user: Uuid) {
+        let ids = InternalUuids::get();
+        if ids.obj_login != f.name(crate::database::common::OBJ_LOGIN) {
+            server
+                .db_repository()
+                .create_casbin_name(casbin_name::ActiveModel {
+                    id: Set(ids.obj_login),
+                    ptype: Set(NamePtype::InternalObjectType),
+                    name: Set(format!("login-{}", ids.obj_login)),
+                    is_active: Set(true),
+                    updated_by: Set(f.admin_id),
+                    ..Default::default()
+                })
+                .await
+                .expect("insert login object");
+        }
+        policy(server, f.admin_id, user, ids.obj_login, ids.act_login).await;
+    }
+
+    /// Two targets `user` can see, so the selector shows its prompt instead
+    /// of connecting at once. They are never reached: the tests leave before
+    /// choosing one.
+    async fn two_targets(server: &BastionServer, f: &fixture::Fixture, user: Uuid) {
+        let repo = server.db_repository();
+        for i in 0..2 {
+            let t = repo
+                .create_target(target::ActiveModel {
+                    id: Set(Uuid::now_v7()),
+                    name: Set(format!("sel-{i}")),
+                    hostname: Set("127.0.0.1".into()),
+                    port: Set(1),
+                    server_public_key: Set(String::new()),
+                    is_active: Set(true),
+                    updated_by: Set(f.admin_id),
+                    ..Default::default()
+                })
+                .await
+                .expect("target");
+            let s = repo
+                .create_secret(secret::ActiveModel {
+                    id: Set(Uuid::now_v7()),
+                    name: Set(format!("sel-secret-{i}")),
+                    user: Set("root".into()),
+                    password: Set(Some(server.encrypt_plain_text("pw").unwrap())),
+                    is_active: Set(true),
+                    updated_by: Set(f.admin_id),
+                    ..Default::default()
+                })
+                .await
+                .expect("secret");
+            let binding = repo
+                .create_target_secret(target_secret::ActiveModel {
+                    id: Set(Uuid::now_v7()),
+                    target_id: Set(t.id),
+                    secret_id: Set(s.id),
+                    is_active: Set(true),
+                    updated_by: Set(f.admin_id),
+                    ..Default::default()
+                })
+                .await
+                .expect("binding")
+                .id;
+            policy(server, f.admin_id, user, binding, InternalUuids::get().act_login).await;
+        }
+    }
+
+    /// What the client has been shown, answering the cursor-position queries
+    /// the line editor makes as a terminal would.
+    struct Screen {
+        channel: russh::Channel<ru_client::Msg>,
+        text: String,
+    }
+
+    impl Screen {
+        async fn until(&mut self, want: &str) {
+            let wait = async {
+                while !self.text.contains(want) {
+                    match self.channel.wait().await {
+                        Some(ChannelMsg::Data { data }) => {
+                            let chunk = String::from_utf8_lossy(&data);
+                            if chunk.contains("\x1b[6n") {
+                                self.channel.data(&b"\x1b[1;1R"[..]).await.unwrap();
+                            }
+                            self.text.push_str(&chunk);
+                        }
+                        Some(ChannelMsg::Close) | None => break,
+                        Some(_) => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .unwrap_or_else(|_| panic!("{want:?} never shown; screen:\n{}", self.text));
+            assert!(
+                self.text.contains(want),
+                "{want:?} never shown; screen:\n{}",
+                self.text
+            );
+        }
+
+        /// The status the server reports for the channel, waiting for it to
+        /// close if it closes first without one.
+        async fn exit_status(&mut self) -> Option<u32> {
+            let wait = async {
+                loop {
+                    match self.channel.wait().await {
+                        Some(ChannelMsg::Data { data }) => {
+                            let chunk = String::from_utf8_lossy(&data);
+                            if chunk.contains("\x1b[6n") {
+                                self.channel.data(&b"\x1b[1;1R"[..]).await.unwrap();
+                            }
+                            self.text.push_str(&chunk);
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => break Some(exit_status),
+                        Some(ChannelMsg::Close) | None => break None,
+                        Some(_) => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .unwrap_or_else(|_| panic!("no exit status; screen:\n{}", self.text))
+        }
+
+        async fn type_line(&mut self, line: &str) {
+            self.text.clear();
+            self.channel
+                .data(format!("{line}\r").as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A client logged in under its plain name — the target selector — with
+    /// a pty and the shell asked for, and the screen it is shown.
+    async fn connect_selector(server: &mut BastionServer) -> Screen {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let server_config = Arc::new(ru_server::Config {
+            keys: vec![key],
+            ..Default::default()
+        });
+        let handler = ru_server::Server::new_client(server, None);
+        let (server_io, client_io) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move {
+            ru_server::run_stream(server_config, server_io, handler)
+                .await?
+                .await
+        });
+
+        let mut client = ru_client::connect_stream(
+            Arc::new(ru_client::Config::default()),
+            client_io,
+            AnyHostKey,
+        )
+        .await
+        .expect("connect");
+        let auth = client
+            .authenticate_password(LUKA.to_string(), PASSWORD)
+            .await
+            .expect("authenticate");
+        assert!(auth.success());
+        let channel = client.channel_open_session().await.expect("session");
+        channel
+            .request_pty(false, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        channel.request_shell(false).await.unwrap();
+        Screen {
+            channel,
+            text: String::new(),
+        }
+    }
+
+    struct AnyHostKey;
+
+    impl ru_client::Handler for AnyHostKey {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// The server and the database it answers from, for two targets `user`
+    /// can see, so the selector shows its prompt instead of connecting at
+    /// once. The targets are never reached: the tests leave before choosing
+    /// one. The `TestDb` is returned because it owns the temp directory —
+    /// the server's pool opens connections lazily, and one opened after the
+    /// directory is gone takes the handler down with it.
+    async fn server_with_two_targets() -> (BastionServer, fixture::TestDb) {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        two_targets(&server, f, luka).await;
+        server.reload_policies().await.unwrap();
+        (server, db)
+    }
+
+    /// `exit` leaves the selector and reports status 0, so `ssh` itself
+    /// exits 0; a channel closed without a status reads as failure.
+    #[tokio::test]
+    async fn a_typed_exit_reports_zero() {
+        let (mut server, _db) = server_with_two_targets().await;
+        let mut screen = connect_selector(&mut server).await;
+
+        screen.until("Select target").await;
+        screen.until("\x1b[96m> ").await;
+        screen.type_line("exit").await;
+        assert_eq!(screen.exit_status().await, Some(0));
+    }
+
+    /// Ctrl+D at the prompt leaves the selector the same way `exit` does.
+    #[tokio::test]
+    async fn ctrl_d_reports_zero() {
+        let (mut server, _db) = server_with_two_targets().await;
+        let mut screen = connect_selector(&mut server).await;
+
+        screen.until("\x1b[96m> ").await;
+        screen.channel.data(&b"\x04"[..]).await.unwrap();
+        assert_eq!(screen.exit_status().await, Some(0));
+    }
 }

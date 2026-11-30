@@ -7,8 +7,8 @@ use crate::i18n::{Lang, Strings};
 use crate::server::event_log::{Audit, Change, EventKind, EventLogger, Object, dependents_items};
 use crate::server::widgets::{
     AdminTable, DisplayMode, FieldsToArray, Help, Message, TabBar, TableData as TD, Theme,
-    centered_area, closes_help_popup, common::*, popup_block, render_confirm_dialog,
-    render_footer, render_help_popup, render_message_popup,
+    centered_area, closes_help_popup, common::*, popup_block, render_confirm_dialog, render_footer,
+    render_help_popup, render_message_popup,
 };
 use ::log::{error, info, warn};
 use crossterm::event::{self, KeyCode, KeyEvent, KeyModifiers, NoTtyEvent, SenderWriter};
@@ -711,11 +711,11 @@ where
                     }
                     continue;
                 }
-                if let KeyCode::Char('?') = key.code {
-                    if !self.editor_types_question_mark() {
-                        self.help_open = true;
-                        continue;
-                    }
+                if let KeyCode::Char('?') = key.code
+                    && !self.editor_types_question_mark()
+                {
+                    self.help_open = true;
+                    continue;
                 }
 
                 match self.editor {
@@ -1268,7 +1268,13 @@ where
             render_message_popup(table_area, frame.buffer_mut(), msg, theme, tr);
         }
         if self.help_open {
-            render_help_popup(table_area, frame.buffer_mut(), self.help_text(), self.theme, tr);
+            render_help_popup(
+                table_area,
+                frame.buffer_mut(),
+                self.help_text(),
+                self.theme,
+                tr,
+            );
         }
         self.render_footer(frame, footer_area);
     }
@@ -1578,9 +1584,7 @@ where
             Editor::CasbinName(e) => e.as_ref().form.types_question_mark(),
             Editor::CommandSet(e) => e.as_ref().form.types_question_mark(),
             Editor::Permission(e) => e.as_ref().types_question_mark(),
-            Editor::Bind(_) | Editor::CasbinGroup(_) | Editor::GrantRole(_) | Editor::None => {
-                false
-            }
+            Editor::Bind(_) | Editor::CasbinGroup(_) | Editor::GrantRole(_) | Editor::None => false,
         }
     }
 

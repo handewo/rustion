@@ -1,8 +1,10 @@
 use crossterm::{event::NoTtyEvent, terminal::WindowSize};
 
 mod completion;
+mod prompt;
 
 pub use completion::BastionCompleter;
+pub use prompt::PlainPrompt;
 
 pub fn window_change(
     tty: &mut NoTtyEvent,

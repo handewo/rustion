@@ -679,6 +679,30 @@ mod through_the_bastion {
                 .unwrap_or_else(|_| panic!("channel never closed; screen:\n{}", self.text));
         }
 
+        /// The exit status the client is shown, or `None` if the channel
+        /// ended without sending one.
+        async fn exit_status(&mut self) -> Option<u32> {
+            let wait = async {
+                loop {
+                    match self.channel.wait().await {
+                        Some(ChannelMsg::Data { data }) => {
+                            let chunk = String::from_utf8_lossy(&data);
+                            if chunk.contains("\x1b[6n") {
+                                self.channel.data(&b"\x1b[1;1R"[..]).await.unwrap();
+                            }
+                            self.text.push_str(&chunk);
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => break Some(exit_status),
+                        Some(ChannelMsg::Close) | None => break None,
+                        Some(_) => {}
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), wait)
+                .await
+                .unwrap_or_else(|_| panic!("no exit status; screen:\n{}", self.text))
+        }
+
         async fn type_line(&mut self, line: &str) {
             self.text.clear();
             self.channel
@@ -760,7 +784,7 @@ mod through_the_bastion {
         screen.until(&format!("root@{target}")).await;
 
         screen.type_line(&target).await;
-        let prompt = format!("root@{target}> ");
+        let prompt = format!("root@{target}\x1b[96m> ");
         screen.until(&prompt).await;
 
         screen.type_line("df").await;
@@ -774,16 +798,16 @@ mod through_the_bastion {
 
         // A failed command leaves its exit code in the prompt, in red.
         screen.type_line("false").await;
-        screen.until("\x1b[91m[3]\x1b[92m> ").await;
+        screen.until("\x1b[91m[3]\x1b[96m> ").await;
 
         // Refused on the bastion: nothing reaches the target, and the
         // refusal leaves its shell-style code in the prompt.
         screen.type_line("df ; sh").await;
         screen.until("arguments not allowed").await;
-        screen.until("\x1b[91m[126]\x1b[92m> ").await;
+        screen.until("\x1b[91m[126]\x1b[96m> ").await;
         screen.type_line("sh").await;
         screen.until("command not found").await;
-        screen.until("\x1b[91m[127]\x1b[92m> ").await;
+        screen.until("\x1b[91m[127]\x1b[96m> ").await;
         // A built-in that succeeds clears the code again.
         screen.type_line("help df").await;
         screen.until("USAGE:").await;
@@ -791,11 +815,11 @@ mod through_the_bastion {
         // A `cd` the policy refuses leaves a failed `cd`'s 1.
         screen.type_line("cd /etc").await;
         screen.until("not allowed").await;
-        screen.until("\x1b[91m[1]\x1b[92m> ").await;
+        screen.until("\x1b[91m[1]\x1b[96m> ").await;
         assert!(!screen.text.contains("/usr/bin"), "{}", screen.text);
 
         screen.type_line("exit").await;
-        screen.until("\x1b[92m> ").await;
+        screen.until("\x1b[96m> ").await;
         screen.type_line("exit").await;
 
         let execs: Vec<String> = fake
@@ -862,7 +886,7 @@ mod through_the_bastion {
         let mut screen = connect_shell(&mut server).await;
         screen.until("> ").await;
         screen.type_line(&target).await;
-        let prompt = format!("root@{target}> ");
+        let prompt = format!("root@{target}\x1b[96m> ");
         screen.until(&prompt).await;
         screen.type_line("df").await;
         screen.until("disk\r\n").await;
@@ -903,8 +927,67 @@ mod through_the_bastion {
         );
 
         screen.type_line("exit").await;
-        screen.until("\x1b[92m> ").await;
+        screen.until("\x1b[96m> ").await;
         screen.type_line("exit").await;
+    }
+
+    /// Typing is coloured by the word list the completer offers, as in the
+    /// admin and selector prompts: red while the line matches nothing of
+    /// it, green for the word once it completes.
+    #[tokio::test]
+    async fn typing_shows_the_set_matches_in_colour() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, _fake) = target_with_commands(&server, f, luka).await;
+        server.reload_policies().await.unwrap();
+
+        let mut screen = connect_shell(&mut server).await;
+        screen.until("> ").await;
+        screen.type_line(&target).await;
+        let prompt = format!("root@{target}\x1b[96m> ");
+        screen.until(&prompt).await;
+
+        // "d" alone matches nothing the set grants, "df" does.
+        screen.type_keys("df").await;
+        screen.until("disk\r\n").await;
+        screen.until("\x1b[31md").await;
+        screen.until("\x1b[32mdf").await;
+        screen.until(&prompt).await;
+
+        screen.type_line("exit").await;
+        screen.until("\x1b[96m> ").await;
+        screen.type_line("exit").await;
+    }
+
+    /// A clean `exit` reports status 0 to the client, so `ssh` itself
+    /// exits 0; a channel closed without a status reads as failure.
+    #[tokio::test]
+    async fn a_normal_exit_reports_zero() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        // The fixture grants login through its own internal-uuids, but the
+        // process-wide `InternalUuids` belong to whichever test's server was
+        // built first, and every seeded database draws fresh ones. Reload,
+        // so the rule `grant_login` wrote under those ids is what `enforce`
+        // reads, whichever server won that race.
+        server.reload_policies().await.unwrap();
+
+        let mut screen = connect_shell(&mut server).await;
+        screen.until("> ").await;
+        screen.type_line("exit").await;
+        assert_eq!(screen.exit_status().await, Some(0));
     }
 
     /// A command may exit 125 of its own accord — the same number the run
@@ -927,14 +1010,14 @@ mod through_the_bastion {
         let mut screen = connect_shell(&mut server).await;
         screen.until("> ").await;
         screen.type_line(&target).await;
-        let clean = format!("root@{target}> ");
+        let clean = format!("root@{target}\x1b[96m> ");
         screen.until(&clean).await;
 
         // The line runs — the working directory is alive — and exits 125
         // on its own: the prompt keeps the number, and neither the hint
         // nor a `cd:` error is said.
         screen.type_line("code125").await;
-        screen.until("\x1b[91m[125]\x1b[92m> ").await;
+        screen.until("\x1b[91m[125]\x1b[96m> ").await;
         assert!(
             !screen.text.contains("no longer exists"),
             "the directory is alive; nothing is said:\n{}",
@@ -952,7 +1035,7 @@ mod through_the_bastion {
         screen.until(&clean).await;
 
         screen.type_line("exit").await;
-        screen.until("\x1b[92m> ").await;
+        screen.until("\x1b[96m> ").await;
         screen.type_line("exit").await;
 
         let execs: Vec<String> = fake
@@ -1000,14 +1083,14 @@ mod through_the_bastion {
         let mut screen = connect_shell(&mut server).await;
         screen.until("> ").await;
         screen.type_line(&target).await;
-        let clean = format!("root@{target}> ");
+        let clean = format!("root@{target}\x1b[96m> ");
         screen.until(&clean).await;
 
         // The run exits 125 of its own accord, and the check that tells
         // the sentinel apart never gets its answer: the code stays the
         // command's own, and the hint is not said.
         screen.type_line("code125").await;
-        screen.until("\x1b[91m[125]\x1b[92m> ").await;
+        screen.until("\x1b[91m[125]\x1b[96m> ").await;
         assert!(
             !screen.text.contains("no longer exists"),
             "a slow target has not said the directory is gone:\n{}",
@@ -1018,7 +1101,7 @@ mod through_the_bastion {
         // the anchor is gone — the failed prompt alone says the line did
         // not go through.
         screen.type_line("cd /var/log").await;
-        screen.until("\x1b[91m[1]\x1b[92m> ").await;
+        screen.until("\x1b[91m[1]\x1b[96m> ").await;
         assert!(
             !screen.text.contains("not allowed"),
             "the target never resolved it:\n{}",
@@ -1041,7 +1124,7 @@ mod through_the_bastion {
         screen.until(&clean).await;
 
         screen.type_line("exit").await;
-        screen.until("\x1b[92m> ").await;
+        screen.until("\x1b[96m> ").await;
         screen.type_line("exit").await;
 
         // The sentinel check is sent — its answer just never comes in
@@ -1088,8 +1171,8 @@ mod through_the_bastion {
         let mut screen = connect_shell(&mut server).await;
         screen.until("> ").await;
         screen.type_line(&target).await;
-        let clean = format!("root@{target}> ");
-        let failed = "\x1b[91m[1]\x1b[92m> ";
+        let clean = format!("root@{target}\x1b[96m> ");
+        let failed = "\x1b[91m[1]\x1b[96m> ";
         screen.until(&clean).await;
 
         for round in 0..3 {
@@ -1120,7 +1203,7 @@ mod through_the_bastion {
         }
 
         screen.type_line("exit").await;
-        screen.until("\x1b[92m> ").await;
+        screen.until("\x1b[96m> ").await;
         screen.type_line("exit").await;
 
         // One cd query for the `cd`, one run for each `df`: nothing more.
@@ -1169,8 +1252,8 @@ mod through_the_bastion {
         let mut screen = connect_shell(&mut server).await;
         screen.until("> ").await;
         screen.type_line(&target).await;
-        let clean = format!("root@{target}> ");
-        let failed = "\x1b[91m[1]\x1b[92m> ";
+        let clean = format!("root@{target}\x1b[96m> ");
+        let failed = "\x1b[91m[1]\x1b[96m> ";
         screen.until(&clean).await;
 
         // Into a directory that is then removed from under the visit.
@@ -1212,7 +1295,7 @@ mod through_the_bastion {
         screen.until(&clean).await;
 
         screen.type_line("exit").await;
-        screen.until("\x1b[92m> ").await;
+        screen.until("\x1b[96m> ").await;
         screen.type_line("exit").await;
 
         let execs: Vec<String> = fake
@@ -1268,8 +1351,8 @@ mod through_the_bastion {
         let mut screen = connect_shell(&mut server).await;
         screen.until("> ").await;
         screen.type_line(&target).await;
-        let clean = format!("root@{target}> ");
-        let failed = "\x1b[91m[1]\x1b[92m> ";
+        let clean = format!("root@{target}\x1b[96m> ");
+        let failed = "\x1b[91m[1]\x1b[96m> ";
         screen.until(&clean).await;
 
         screen.type_line("cd /var/log/gone").await;
@@ -1312,7 +1395,7 @@ mod through_the_bastion {
         screen.until(&clean).await;
 
         screen.type_line("exit").await;
-        screen.until("\x1b[92m> ").await;
+        screen.until("\x1b[96m> ").await;
         screen.type_line("exit").await;
 
         let execs: Vec<String> = fake

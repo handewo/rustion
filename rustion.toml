@@ -43,7 +43,11 @@ target_cache_duration = "30m"
 # Time to wait before sending authentication rejection response
 # This helps prevent brute-force attacks by slowing down failed auth attempts
 # Default: 1s
-auth_rejection_time = "10ms"
+auth_rejection_time = "1000ms"
+
+# How many lines each user's history keeps
+# Default: 3000
+# history_size = 3000
 
 # SSH server identification string sent to clients
 # This appears in client logs and SSH banner
@@ -61,7 +65,7 @@ secret_key = "2MMVPJvaDcwBecSOwvG1/fJueEmJHdNuJq3DoyUQ5I0="
 # Enable recording interactive with targets
 # This only work if pty requested
 # Default: false
-enable_record = true
+enable_record = false
 
 # Enable recording input from user
 record_input = false

@@ -36,15 +36,13 @@ use commands::{Cd, Commands, EXIT_FAILURE, EXIT_NOT_FOUND, Line, expand_tilde, s
 use crossterm::event::SenderWriter;
 use log::{debug, warn};
 use reedline::{
-    ColumnarMenu, Emacs, KeyCode, KeyModifiers, Keybindings, MenuBuilder, Prompt, PromptEditMode,
-    PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu, Signal,
-    default_emacs_keybindings,
+    ColumnarMenu, Emacs, ExampleHighlighter, KeyCode, KeyModifiers, Keybindings, MenuBuilder,
+    Reedline, ReedlineEvent, ReedlineMenu, Signal, default_emacs_keybindings,
 };
 use run::{Job, Outcome};
 use russh::client as ru_client;
 use russh::server as ru_server;
 use russh::{Channel, ChannelId};
-use std::borrow::Cow;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -59,8 +57,9 @@ pub(crate) use commands::DenyReason;
 /// which the check tells apart.
 const PWD_GONE: u32 = 125;
 
-/// Start the shell on `channel`. Returns once it runs; it closes the channel
-/// when the user leaves.
+/// Start the shell on `channel`. Returns once it runs; it reports the
+/// shell's exit code to the client — 0 when the user leaves, 1 when it
+/// fails — and closes the channel.
 pub(crate) async fn shell_request<B>(
     params: PtyParams<B>,
     terminal: Terminal,
@@ -85,7 +84,7 @@ where
     } = params;
 
     let (send_to_session, mut recv_from_prompt) = mpsc::channel::<Bytes>(16);
-    let (done, mut is_done) = mpsc::channel::<()>(1);
+    let (done, mut is_done) = mpsc::channel::<u32>(1);
     let recording = no_recording();
 
     // Everything the user sees goes through here, so a visit's recording
@@ -99,6 +98,10 @@ where
             }
             handle.data(channel, d).await.is_ok()
         };
+        // How the shell ended: 0 when the user left, 1 when it failed.
+        // Sent before the close, as every application does — a channel
+        // closed without a status reads to the client as failure.
+        let mut status = 0;
         loop {
             tokio::select! {
                 data = recv_from_prompt.recv() => match data {
@@ -108,7 +111,11 @@ where
                     },
                     None => break,
                 },
-                _ = is_done.recv() => {
+                code = is_done.recv() => {
+                    let Some(code) = code else {
+                        break;
+                    };
+                    status = code;
                     // What the shell wrote last is still queued: deliver it
                     // before the channel closes.
                     while let Ok(d) = recv_from_prompt.try_recv() {
@@ -120,6 +127,7 @@ where
                 }
             }
         }
+        let _ = handle.exit_status_request(channel, status).await;
         if handle.close(channel).await.is_err() {
             warn!("[{}] Fail to close channel", handler_id);
         }
@@ -166,10 +174,14 @@ where
             handler_id,
             reedline: Some(editor),
         };
-        if let Err(e) = shell.top(&mut editor).await {
-            warn!("[{}] Limited shell ended: {}", handler_id, e);
-        }
-        let _ = done.send(()).await;
+        let code = match shell.top(&mut editor).await {
+            Ok(()) => 0,
+            Err(e) => {
+                warn!("[{}] Limited shell ended: {}", handler_id, e);
+                1
+            }
+        };
+        let _ = done.send(code).await;
     });
     Ok(())
 }
@@ -202,11 +214,22 @@ impl Editor {
             crate::terminal::BastionCompleter::with_inclusions(&['-', '_', '@', '.'])
                 .set_min_word_len(0),
         );
-        completer.insert(words);
-        let reedline = self.reedline.take()?.with_completer(completer);
+        completer.insert(words.clone());
+        // What the completer offers is what turns green: the highlighter
+        // shares its word list, so a granted word settles green as it
+        // completes and a line matching nothing shows red — the same
+        // typing feedback as the admin and selector prompts.
+        let reedline = self
+            .reedline
+            .take()?
+            .with_completer(completer)
+            .with_highlighter(Box::new(ExampleHighlighter::new(words)));
         let reedline = self.reedline.insert(reedline);
         loop {
-            match reedline.read_line(&PlainPrompt(prompt.clone())).await {
+            match reedline
+                .read_line(&crate::terminal::PlainPrompt::new(prompt.clone()))
+                .await
+            {
                 Ok(Signal::Success(line)) => return Some(line),
                 Ok(Signal::CtrlC(_buf)) => continue,
                 Ok(Signal::CtrlD) => return None,
@@ -297,7 +320,9 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             // listing and a refresh is a few indexed queries however long the menu is.
             let targets = self.targets().await?;
             let names = target_names(&targets);
-            let Some(line) = editor.read_line("> ".into(), names.clone()).await else {
+            // No text of its own: the `> ` is the mode indicator, as in the
+            // admin and selector prompts.
+            let Some(line) = editor.read_line(String::new(), names.clone()).await else {
                 return Ok(());
             };
             match line.trim() {
@@ -417,17 +442,18 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
     ) -> Result<(), AppError> {
         loop {
             // The prompt carries the last command's exit code when it
-            // failed, until the next command runs.
+            // failed, until the next command runs. The `> ` is the mode
+            // indicator, painted after the text in its own colour.
             let prompt = if visit.last_status == 0 {
                 format!(
-                    "{}@{}> ",
+                    "{}@{}",
                     visit.binding.secret_user, visit.binding.target_name
                 )
             } else {
-                // The code in light red, then back to the light green the
-                // line editor paints the rest of the prompt in.
+                // The code in light red; the indicator's colour, painted
+                // after the text, takes over on its own.
                 format!(
-                    "{}@{} \x1b[91m[{}]\x1b[92m> ",
+                    "{}@{} \x1b[91m[{}]",
                     visit.binding.secret_user, visit.binding.target_name, visit.last_status
                 )
             };
@@ -896,34 +922,6 @@ fn pick<'a>(targets: &'a [TargetSecretName], name: &str) -> Pick<'a> {
     }
 }
 
-/// A prompt shown as given, with no edit-mode indicator. The history search
-/// still says what it is doing — the same words as the admin and selector
-/// prompts — because without it Ctrl+R looks dead: the mode is entered and
-/// the typed keys become the search term, but the screen says nothing.
-struct PlainPrompt(String);
-
-impl Prompt for PlainPrompt {
-    fn render_prompt_left(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.0)
-    }
-    fn render_prompt_right(&self) -> Cow<'_, str> {
-        Cow::Borrowed("")
-    }
-    fn render_prompt_indicator(&self, _mode: PromptEditMode) -> Cow<'_, str> {
-        Cow::Borrowed("")
-    }
-    fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
-        Cow::Borrowed("")
-    }
-    fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
-        let prefix = match search.status {
-            PromptHistorySearchStatus::Passing => "",
-            PromptHistorySearchStatus::Failing => "failing ",
-        };
-        Cow::Owned(format!("({prefix}reverse-search: {}) ", search.term))
-    }
-}
-
 fn add_menu_keybindings(keybindings: &mut Keybindings) {
     keybindings.add_binding(
         KeyModifiers::NONE,
@@ -938,34 +936,4 @@ fn add_menu_keybindings(keybindings: &mut Keybindings) {
         KeyCode::BackTab,
         ReedlineEvent::MenuPrevious,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The history search says what it is doing, as the admin and selector
-    /// prompts do: without it Ctrl+R looks dead — the mode is entered, the
-    /// typed keys become the search term, and the screen does not change
-    /// until a line matches.
-    #[test]
-    fn the_history_search_indicator_names_the_mode_and_term() {
-        let prompt = PlainPrompt(String::new());
-        let passing = PromptHistorySearch::new(
-            reedline::PromptHistorySearchStatus::Passing,
-            "df".to_string(),
-        );
-        assert_eq!(
-            prompt.render_prompt_history_search_indicator(passing),
-            "(reverse-search: df) "
-        );
-        let failing = PromptHistorySearch::new(
-            reedline::PromptHistorySearchStatus::Failing,
-            "dfx".to_string(),
-        );
-        assert_eq!(
-            prompt.render_prompt_history_search_indicator(failing),
-            "(failing reverse-search: dfx) "
-        );
-    }
 }
