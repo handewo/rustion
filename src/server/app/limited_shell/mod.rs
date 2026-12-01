@@ -32,7 +32,9 @@ use crate::server::event_log::{Audit, EventKind, EventLogger, labelled};
 use crate::server::extend_policy::{ExtendPolicyReq, RequestKind};
 use crate::server::{CompiledCommandSet, HandlerBackend};
 use bytes::Bytes;
-use commands::{Cd, Commands, EXIT_FAILURE, EXIT_NOT_FOUND, Line, expand_tilde, sh_quote};
+use commands::{
+    Cd, Commands, EXIT_FAILURE, EXIT_NOT_FOUND, Line, expand_tilde, job_builtin, sh_quote,
+};
 use crossterm::event::SenderWriter;
 use log::{debug, warn};
 use reedline::{
@@ -277,6 +279,31 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
         self.say(&lines.join("\n")).await
     }
 
+    /// The user's running commands, as `rjobs` shows them: the number, the
+    /// age, the binding as the `>` menu shows it, and the line as typed.
+    fn rjobs_lines(&self) -> Vec<String> {
+        self.backend
+            .jobs()
+            .list(self.user_id)
+            .iter()
+            .map(|j| {
+                format!(
+                    "[{}]  {}  {}  {}",
+                    j.number,
+                    j.age(),
+                    j.target,
+                    j.line
+                )
+            })
+            .collect()
+    }
+
+    /// `rkill [JOB_ID]`: `true` when a stop went out, `false` when no such job
+    /// runs. The stopped command's own session says how it ended.
+    fn rkill(&self, number: u64) -> bool {
+        self.backend.jobs().kill(self.user_id, number)
+    }
+
     fn request(&self) -> ExtendPolicyReq {
         ExtendPolicyReq::of(self.client_ip, RequestKind::Other)
     }
@@ -325,6 +352,33 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             let Some(line) = editor.read_line(String::new(), names.clone()).await else {
                 return Ok(());
             };
+            // The job built-ins run here too: the stuck command this
+            // prompt cannot reach — it runs in another session — is
+            // listed here and stopped here.
+            match job_builtin(line.trim()) {
+                Ok(Some(Line::Jobs)) => {
+                    let lines = self.rjobs_lines();
+                    if !lines.is_empty() {
+                        self.say_lines(&lines).await?;
+                    }
+                    continue;
+                }
+                Ok(Some(Line::Kill(number))) => {
+                    if !self.rkill(number) {
+                        self.say(&fill!(self.tr.ls_no_such_job, number = number))
+                            .await?;
+                    }
+                    continue;
+                }
+                // `job_builtin` names only the two above; the type says
+                // `Line`, so let the rest mean nothing here.
+                Ok(Some(_)) => {}
+                Err(usage) => {
+                    self.say(&fill!(self.tr.ls_usage_is, usage = usage)).await?;
+                    continue;
+                }
+                Ok(None) => {}
+            }
             match line.trim() {
                 "" => {}
                 "exit" => return Ok(()),
@@ -504,6 +558,20 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             Line::Empty => {}
             Line::Exit => return Ok(Next::Leave),
             Line::Pwd => self.say(&visit.pwd).await?,
+            // `rjobs`: the user's commands running in any session. An
+            // empty table says nothing, as fish's `jobs` does.
+            Line::Jobs => {
+                let lines = self.rjobs_lines();
+                if !lines.is_empty() {
+                    self.say_lines(&lines).await?;
+                }
+            }
+            Line::Kill(number) => {
+                if !self.rkill(number) {
+                    visit.last_status = EXIT_FAILURE;
+                    self.say(&fill!(tr.ls_no_such_job, number = number)).await?
+                }
+            }
             Line::Help(None) => self.say_lines(&commands.help(tr)).await?,
             Line::Help(Some(alias)) => match commands.help_for(&alias, tr) {
                 Some(lines) => self.say_lines(&lines).await?,
@@ -554,8 +622,29 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                     "[{}] Limited shell runs on {}: {}",
                     self.handler_id, visit.label, command
                 );
-                let (outcome, at_line_start) =
-                    run::run(channel, job, &self.input, &mut self.from_user, &self.out).await?;
+                // On the jobs table, for `rjobs` and `rkill` from any of
+                // the user's sessions. `registered` dropping — every
+                // return path from here included — takes the job off it.
+                let (registered, mut kill_rx) = self.backend.jobs().register(
+                    self.user_id,
+                    &format!(
+                        "{}@{}",
+                        visit.binding.secret_user, visit.binding.target_name
+                    ),
+                    line,
+                );
+                let (outcome, at_line_start) = run::run(
+                    channel,
+                    job,
+                    &self.input,
+                    &mut self.from_user,
+                    &mut kill_rx,
+                    &self.out,
+                )
+                .await?;
+                // The run over: the job leaves the table here, or on any
+                // earlier return from this scope.
+                drop(registered);
                 if !at_line_start {
                     self.out.send(Bytes::from_static(b"\r\n")).await.ok();
                 }
@@ -887,6 +976,8 @@ fn target_names(targets: &[TargetSecretName]) -> Vec<String> {
         }
     }
     names.push("help".into());
+    names.push("rjobs".into());
+    names.push("rkill".into());
     names.push("exit".into());
     names
 }

@@ -517,6 +517,8 @@ strings! {
     ls_timed_out,
     ls_stopped,
     ls_not_started,
+    /// `{number}`
+    ls_no_such_job,
     ls_commands,
     ls_builtins,
     ls_none,
@@ -528,6 +530,12 @@ strings! {
     ls_help_cd,
     ls_help_pwd,
     ls_help_exit,
+    ls_help_rjobs,
+    ls_help_rkill,
+    /// `help rjobs`: what the listing's one line leaves out, a line per `\n`.
+    ls_help_rjobs_detail,
+    /// `help rkill`: what the listing's one line leaves out, a line per `\n`.
+    ls_help_rkill_detail,
     // Why a line was refused, in the shell and in the audit trail.
     r_unknown_command,
     r_not_allowed,

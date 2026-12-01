@@ -7,6 +7,7 @@ pub mod error;
 mod event_log;
 mod extend_policy;
 pub mod init_service;
+mod jobs;
 mod target_client;
 mod test;
 mod tty;
@@ -14,6 +15,7 @@ mod widgets;
 
 pub use bastion_server::BastionServer;
 pub use casbin::{CompiledCommandSet, RuleNode, RuleType};
+pub(crate) use jobs::RunningJobs;
 
 use crate::database::DatabaseRepository;
 use crate::database::Uuid;
@@ -117,6 +119,10 @@ pub(super) trait HandlerBackend: Send + Clone {
 
     /// How long a limited-shell command may run; zero is no limit.
     fn command_timeout(&self) -> std::time::Duration;
+
+    /// The commands running, for `rjobs` and `rkill` from any of a user's
+    /// sessions.
+    fn jobs(&self) -> &RunningJobs;
 
     /// How many history rows a prompt keeps per user and scope; zero
     /// disables the histories.

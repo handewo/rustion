@@ -1,5 +1,6 @@
 use super::casbin;
 use super::extend_policy::ExtendPolicyReq;
+use super::RunningJobs;
 use crate::database::DatabaseRepository;
 use crate::database::Uuid;
 use crate::database::common::{INTERNAL_ACTIONS, INTERNAL_OBJECTS, InternalUuids};
@@ -55,6 +56,9 @@ pub struct BastionServer {
     /// The role graphs and policies `enforce` reads, held in memory. See
     /// [`casbin::Snapshot`] for when it is reloaded.
     snapshot: Arc<RwLock<casbin::Snapshot>>,
+    /// The commands running, for `rjobs` and `rkill` from any of a user's
+    /// sessions.
+    jobs: RunningJobs,
 }
 
 impl Server for BastionServer {
@@ -168,6 +172,7 @@ impl BastionServer {
             client_user_pool,
             connection_pool,
             snapshot,
+            jobs: RunningJobs::default(),
         })
     }
 
@@ -660,6 +665,10 @@ impl super::HandlerBackend for BastionServer {
 
     fn command_timeout(&self) -> std::time::Duration {
         self.config.command_timeout
+    }
+
+    fn jobs(&self) -> &RunningJobs {
+        &self.jobs
     }
 
     fn history_size(&self) -> usize {

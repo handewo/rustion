@@ -308,6 +308,7 @@ pub const FR: Strings = Strings {
     ls_timed_out: "Arrêté : la commande a duré plus de {limit}",
     ls_stopped: "Arrêté",
     ls_not_started: "La cible a refusé d'exécuter la commande",
+    ls_no_such_job: "Aucune tâche : {number}",
     ls_commands: "Commandes :",
     ls_builtins: "Intégrées :",
     ls_none: "(aucune)",
@@ -319,6 +320,14 @@ pub const FR: Strings = Strings {
     ls_help_cd: "Changer de répertoire ; seul, aller au répertoire personnel ; cd - revient",
     ls_help_pwd: "Afficher le répertoire courant",
     ls_help_exit: "Quitter cette cible",
+    ls_help_rjobs: "Lister vos commandes en cours, de toutes les sessions",
+    ls_help_rkill: "Arrêter une commande en cours, par son numéro rjobs",
+    ls_help_rjobs_detail: "Lister les commandes que vous avez lancées et qui tournent encore, dans toutes vos sessions.\n\
+                           Chaque ligne : ID de tâche, temps d'exécution, utilisateur@cible et la ligne telle que saisie.",
+    ls_help_rkill_detail: "Arrêter la commande en cours avec l'ID de tâche JOB_ID, tel que rjobs le liste.\n\
+                           Pour une commande que Ctrl-C n'arrête pas, ou qui tourne dans une autre de vos sessions :\n\
+                           ouvrez une nouvelle session ssh, lancez rjobs, puis rkill [JOB_ID].\n\
+                           Cela ne tue pas vraiment la commande sur la cible : cela arrête seulement la session client qui l'exécute, donc la commande peut continuer à tourner sur la cible.",
     r_unknown_command: "commande inconnue",
     r_not_allowed: "arguments non autorisés",
     r_breaks_quoting: "les arguments casseraient les guillemets de la commande",

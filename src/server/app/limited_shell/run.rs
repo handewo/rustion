@@ -104,8 +104,8 @@ pub(crate) enum Outcome {
     Signalled(String),
     /// Stopped by the bastion: `command_timeout` ran out.
     TimedOut,
-    /// The channel closed with no exit status: the user stopped it twice, or
-    /// the target went away.
+    /// The channel closed with no exit status: `rkill` stopped it from
+    /// another session, or the target went away.
     Closed,
     /// The target refused to run it.
     Refused,
@@ -130,6 +130,7 @@ pub(crate) async fn run(
     job: Job<'_>,
     shell: &ShellInput,
     from_user: &mut CommandInput,
+    kill: &mut mpsc::Receiver<()>,
     out: &mpsc::Sender<Bytes>,
 ) -> Result<(Outcome, bool), ServerError> {
     // Keystrokes typed before the command started were meant for the prompt.
@@ -150,7 +151,7 @@ pub(crate) async fn run(
     }
 
     shell.set_running(true);
-    let result = pump(&mut read, &write, &job, from_user, out).await;
+    let result = pump(&mut read, &write, &job, from_user, kill, out).await;
     shell.set_running(false);
     result
 }
@@ -160,6 +161,7 @@ async fn pump(
     write: &russh::ChannelWriteHalf<ru_client::Msg>,
     job: &Job<'_>,
     from_user: &mut CommandInput,
+    kill: &mut mpsc::Receiver<()>,
     out: &mpsc::Sender<Bytes>,
 ) -> Result<(Outcome, bool), ServerError> {
     let pty = job.pty.is_some();
@@ -171,18 +173,22 @@ async fn pump(
     let mut at_line_start = true;
     let mut line = LineInput::default();
     let mut outcome = None;
-    let mut interrupts = 0;
     let mut timed_out = false;
     let mut closing_since: Option<Instant> = None;
     let deadline = (!job.timeout.is_zero()).then(|| Instant::now() + job.timeout);
     let far = Instant::now() + Duration::from_secs(365 * 24 * 3600);
 
     loop {
-        let wake = match (closing_since, deadline) {
-            (Some(at), _) => at + GRACE,
-            (None, Some(d)) if !timed_out => d,
-            _ => far,
-        };
+        // The earliest thing the loop may have to act on: the drain after
+        // a close, or the time limit.
+        let mut wake = far;
+        if let Some(at) = closing_since {
+            wake = at + GRACE;
+        } else if let Some(d) = deadline
+            && !timed_out
+        {
+            wake = wake.min(d);
+        }
         tokio::select! {
             msg = read.wait() => {
                 let Some(msg) = msg else { break };
@@ -225,20 +231,25 @@ async fn pump(
                         }
                         Key::Send(b) => write.data(&b[..]).await?,
                         Key::Eof => write.eof().await?,
-                        Key::Interrupt => {
-                            interrupts += 1;
-                            if interrupts == 1 {
-                                write.signal(Sig::INT).await?;
-                            } else {
-                                write.close().await?;
-                                closing_since.get_or_insert_with(Instant::now);
-                            }
-                        }
+                        // Every press just signals: the target's terminal or
+                        // sshd decides what an INT does. Stopping a command
+                        // that ignores it is `rkill`, not the bastion's
+                        // own initiative.
+                        Key::Interrupt => write.signal(Sig::INT).await?,
                     }
                 }
             }
             Some((cols, rows, pw, ph)) = from_user.resize.recv(), if pty => {
                 write.window_change(cols, rows, pw, ph).await?;
+            }
+            // `rkill`, from this session or another: `KILL` where the target
+            // honours `signal` requests, and the close that works everywhere.
+            // A second kill for the same job is harmless: the connection task
+            // drops messages for a channel the close already removed.
+            Some(()) = kill.recv() => {
+                write.signal(Sig::KILL).await?;
+                write.close().await?;
+                closing_since.get_or_insert_with(Instant::now);
             }
             _ = tokio::time::sleep_until(wake) => {
                 if closing_since.is_some() {

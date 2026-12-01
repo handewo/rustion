@@ -308,6 +308,7 @@ pub const JA: Strings = Strings {
     ls_timed_out: "停止しました: コマンドが {limit} を超えて実行されました",
     ls_stopped: "停止しました",
     ls_not_started: "ターゲットがコマンドの実行を拒否しました",
+    ls_no_such_job: "そのようなジョブはありません: {number}",
     ls_commands: "コマンド:",
     ls_builtins: "組み込み:",
     ls_none: "(なし)",
@@ -319,6 +320,14 @@ pub const JA: Strings = Strings {
     ls_help_cd: "ディレクトリを移動。引数なしでホームへ、cd - で前の場所へ",
     ls_help_pwd: "現在のディレクトリを表示",
     ls_help_exit: "このターゲットを離れる",
+    ls_help_rjobs: "すべてのセッションで実行中のコマンドを一覧する",
+    ls_help_rkill: "rjobs の番号で実行中のコマンドを停止する",
+    ls_help_rjobs_detail: "あなたが開始したコマンドのうち、まだ実行中のものをすべてのセッションから一覧します。\n\
+                           各行は順に：ジョブ ID、実行時間、ユーザー@ターゲット、入力したとおりのコマンド行です。",
+    ls_help_rkill_detail: "rjobs に表示されるジョブ ID が JOB_ID の実行中のコマンドを停止します。\n\
+                           Ctrl-C では止まらないコマンドや、別のセッションで実行中のコマンドに使います：\n\
+                           新しい ssh セッションを開き、rjobs を実行してから rkill [JOB_ID] と入力します。\n\
+                           ターゲット上のコマンドを本当に強制終了するわけではなく、実行中のクライアントセッションを止めるだけです。コマンドはターゲット上で動き続けることがあります。",
     r_unknown_command: "不明なコマンド",
     r_not_allowed: "許可されていない引数",
     r_breaks_quoting: "引数がコマンドのクォートを壊します",

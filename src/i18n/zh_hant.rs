@@ -308,6 +308,7 @@ pub const ZH_HANT: Strings = Strings {
     ls_timed_out: "已停止: 命令執行超過了 {limit}",
     ls_stopped: "已停止",
     ls_not_started: "目標拒絕執行該命令",
+    ls_no_such_job: "沒有這樣的工作：{number}",
     ls_commands: "命令:",
     ls_builtins: "內建:",
     ls_none: "(無)",
@@ -319,6 +320,14 @@ pub const ZH_HANT: Strings = Strings {
     ls_help_cd: "切換目錄；不帶參數回到家目錄；cd - 返回上一個目錄",
     ls_help_pwd: "顯示目前目錄",
     ls_help_exit: "離開此目標",
+    ls_help_rjobs: "列出你在所有連線中正在執行的命令",
+    ls_help_rkill: "按 rjobs 中的編號停止一個正在執行的命令",
+    ls_help_rjobs_detail: "列出你在所有連線中仍在執行的命令。\n\
+                           每行依序為：作業 ID、已執行時間、使用者@目標、你輸入的命令列。",
+    ls_help_rkill_detail: "停止 rjobs 列出的、作業 ID 為 JOB_ID 的正在執行的命令。\n\
+                           用於 Ctrl-C 無法停止的命令，或執行在你另一個連線中的命令：\n\
+                           新開一個 ssh 連線，執行 rjobs，然後 rkill [JOB_ID]。\n\
+                           它並不會真正殺死目標上的命令：只是停止執行該命令的用戶端連線，因此命令可能仍在目標上執行。",
     r_unknown_command: "未知命令",
     r_not_allowed: "不允許這些參數",
     r_breaks_quoting: "參數會破壞命令的引號",

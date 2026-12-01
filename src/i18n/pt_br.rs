@@ -308,6 +308,7 @@ pub const PT_BR: Strings = Strings {
     ls_timed_out: "Interrompido: o comando passou de {limit}",
     ls_stopped: "Interrompido",
     ls_not_started: "O destino recusou executar o comando",
+    ls_no_such_job: "Não há esse trabalho: {number}",
     ls_commands: "Comandos:",
     ls_builtins: "Embutidos:",
     ls_none: "(nenhum)",
@@ -319,6 +320,14 @@ pub const PT_BR: Strings = Strings {
     ls_help_cd: "Mudar de diretório; sozinho, vai para o pessoal; cd - volta",
     ls_help_pwd: "Mostrar o diretório atual",
     ls_help_exit: "Sair deste destino",
+    ls_help_rjobs: "Listar seus comandos em execução, de qualquer sessão",
+    ls_help_rkill: "Parar um comando em execução, pelo seu número do rjobs",
+    ls_help_rjobs_detail: "Listar os comandos que você iniciou e que ainda estão em execução, em todas as suas sessões.\n\
+                           Cada linha: ID da tarefa, tempo de execução, usuário@alvo e a linha como foi digitada.",
+    ls_help_rkill_detail: "Parar o comando em execução com o ID de tarefa JOB_ID, conforme o rjobs o lista.\n\
+                           Para um comando que Ctrl-C não para, ou que está em execução em outra das suas sessões:\n\
+                           abra uma nova sessão ssh, execute rjobs e depois rkill [JOB_ID].\n\
+                           Isso não mata de verdade o comando no alvo: apenas interrompe a sessão do cliente que o executa, então o comando pode continuar rodando no alvo.",
     r_unknown_command: "comando desconhecido",
     r_not_allowed: "argumentos não permitidos",
     r_breaks_quoting: "os argumentos quebrariam as aspas do comando",

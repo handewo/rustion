@@ -300,6 +300,8 @@ struct Running {
     shell: Arc<ShellInput>,
     out: mpsc::Receiver<Bytes>,
     task: tokio::task::JoinHandle<(Outcome, bool)>,
+    /// `rkill`: the one message the running command acts on.
+    kill: mpsc::Sender<()>,
 }
 
 impl Running {
@@ -313,6 +315,7 @@ impl Running {
         let channel = client.channel_open_session().await.expect("open channel");
         let (shell, from_user) = ShellInput::new((80, 24, 0, 0));
         let (out_tx, out) = mpsc::channel(64);
+        let (kill, mut kill_rx) = mpsc::channel(1);
         let command = command.to_owned();
         let shell_task = shell.clone();
         let task = tokio::spawn(async move {
@@ -327,11 +330,16 @@ impl Running {
                 stdin,
                 timeout,
             };
-            run::run(channel, job, &shell_task, &mut from_user, &out_tx)
+            run::run(channel, job, &shell_task, &mut from_user, &mut kill_rx, &out_tx)
                 .await
                 .expect("run")
         });
-        Self { shell, out, task }
+        Self {
+            shell,
+            out,
+            task,
+            kill,
+        }
     }
 
     /// Type `data` once the command is running.
@@ -425,15 +433,6 @@ async fn ctrl_c_signals_a_command_without_a_terminal() {
 }
 
 #[tokio::test]
-async fn a_second_ctrl_c_closes_a_command_that_ignores_the_first() {
-    let (client, _) = connect().await;
-    let run = Running::start(&client, "cd -- '/' && /bin/hang", false, false, NO_LIMIT).await;
-    run.type_in(b"\x03").await;
-    run.type_in(b"\x03").await;
-    assert_eq!(run.finish().await.0, Outcome::Closed);
-}
-
-#[tokio::test]
 async fn stdin_without_a_pty_is_edited_on_the_bastion() {
     let (client, target) = connect().await;
     let run = Running::start(&client, "cd -- '/' && /bin/cat", false, true, NO_LIMIT).await;
@@ -455,6 +454,51 @@ async fn the_time_limit_stops_a_command() {
     let run = Running::start(&client, "cd -- '/' && /bin/hang", false, false, limit).await;
     assert_eq!(run.finish().await.0, Outcome::TimedOut);
     assert!(target.seen().contains(&Ev::Signal("TERM".into())));
+}
+
+/// `rkill`, from another session of the same user: the bastion sends
+/// `KILL` — for targets that honour `signal` requests — and closes the
+/// channel, which is what works on one that ignores them (the fake's
+/// `/bin/hang` ignores everything, as OpenSSH before 7.9 does). Ctrl-C
+/// alone never closes: every press only signals.
+#[tokio::test]
+async fn a_kill_closes_a_command_that_ignores_signals() {
+    let (client, target) = connect().await;
+    let run = Running::start(&client, "cd -- '/' && /bin/hang", false, false, NO_LIMIT).await;
+    run.type_in(b"\x03").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!run.task.is_finished(), "no close may come on its own");
+    run.kill.send(()).await.unwrap();
+    assert_eq!(run.finish().await.0, Outcome::Closed);
+    let seen = target.seen();
+    assert!(seen.contains(&Ev::Signal("INT".into())), "{seen:?}");
+    assert!(seen.contains(&Ev::Signal("KILL".into())), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_kill_closes_a_pty_command() {
+    let (client, target) = connect().await;
+    let run = Running::start(&client, "cd -- '/' && /bin/hang", true, true, NO_LIMIT).await;
+    // On a pty Ctrl-C is the target's terminal's to turn into a signal:
+    // raw data, nothing sent. The kill channel is the bastion's own stop.
+    run.type_in(b"\x03").await;
+    assert!(!target.seen().iter().any(|e| matches!(e, Ev::Signal(_))));
+    run.kill.send(()).await.unwrap();
+    assert_eq!(run.finish().await.0, Outcome::Closed);
+    assert!(target.seen().contains(&Ev::Signal("KILL".into())));
+}
+
+/// Two sessions may `rkill` the same job before it dies: the first stops
+/// it, and the second — one press of a key people press twice — must not
+/// turn into an error that takes the owning session down.
+#[tokio::test]
+async fn a_second_kill_of_the_same_job_is_not_an_error() {
+    let (client, target) = connect().await;
+    let run = Running::start(&client, "cd -- '/' && /bin/hang", false, false, NO_LIMIT).await;
+    run.kill.send(()).await.unwrap();
+    run.kill.send(()).await.unwrap();
+    assert_eq!(run.finish().await.0, Outcome::Closed);
+    assert_eq!(target.seen().iter().filter(|e| matches!(e, Ev::Signal(_))).count(), 1);
 }
 
 #[tokio::test]
@@ -499,7 +543,7 @@ mod through_the_bastion {
     use std::sync::Arc;
     use std::time::Duration;
 
-    const CONFIG: &str = r#"{"commands":[{"alias":"code125","exec":"/usr/bin/code125","description":"Exits 125"},{"alias":"df","exec":"/usr/bin/df -h","description":"Disk usage"},{"alias":"false","exec":"/bin/false","description":"Fails"},{"alias":"rmdir","exec":"/bin/rmdir /var/log/gone","description":"Deletes /var/log/gone"}],"cd":["/var/log(/.*)?"]}"#;
+    const CONFIG: &str = r#"{"commands":[{"alias":"code125","exec":"/usr/bin/code125","description":"Exits 125"},{"alias":"df","exec":"/usr/bin/df -h","description":"Disk usage"},{"alias":"false","exec":"/bin/false","description":"Fails"},{"alias":"hang","exec":"/bin/hang","description":"Hangs"},{"alias":"rmdir","exec":"/bin/rmdir /var/log/gone","description":"Deletes /var/log/gone"}],"cd":["/var/log(/.*)?"]}"#;
 
     async fn policy(server: &BastionServer, admin: Uuid, v0: Uuid, v1: Uuid, v2: Uuid) {
         server
@@ -865,6 +909,45 @@ mod through_the_bastion {
         for event in ["command_shell", "command_ran", "command_denied"] {
             assert!(rows.iter().any(|r| r.contains(event)), "{event}: {rows:?}");
         }
+    }
+
+    /// `rjobs` and `rkill` from a second ssh session of the same user: the
+    /// first session's command is listed there and stopped there — the way
+    /// out when the target ignores `signal` requests, as the fake `/bin/hang`
+    /// does and OpenSSH before 7.9 does.
+    #[tokio::test]
+    async fn a_second_session_lists_and_kills_a_running_command() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, _fake) = target_with_commands(&server, f, luka).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let prompt = format!("root@{target}\x1b[96m> ");
+        a.until(&prompt).await;
+        a.type_line("hang").await;
+
+        let mut b = connect_shell(&mut server).await; // a second ssh, same user
+        b.until("> ").await;
+        b.type_line("rjobs").await; // at the top prompt
+        b.until("hang").await;
+        assert!(b.text.contains("[1]"), "{}", b.text);
+        assert!(b.text.contains(&target), "{}", b.text);
+
+        b.type_line("rkill 1").await;
+        a.until("Stopped").await; // session 1 is freed
+        a.until(&prompt).await;
+
+        b.type_line("rkill 1").await; // the job is gone
+        b.until("No such job").await;
     }
 
     /// The lines accepted at the limited shell's prompts land in

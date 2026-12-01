@@ -308,6 +308,7 @@ pub const EN: Strings = Strings {
     ls_timed_out: "Stopped: the command ran longer than {limit}",
     ls_stopped: "Stopped",
     ls_not_started: "The target refused to run the command",
+    ls_no_such_job: "No such job: {number}",
     ls_commands: "Commands:",
     ls_builtins: "Built-in:",
     ls_none: "(none)",
@@ -319,6 +320,14 @@ pub const EN: Strings = Strings {
     ls_help_cd: "Change directory; alone, go home; cd - goes back",
     ls_help_pwd: "Print the working directory",
     ls_help_exit: "Leave this target",
+    ls_help_rjobs: "List your running commands, from any session",
+    ls_help_rkill: "Stop a running command, by its rjobs number",
+    ls_help_rjobs_detail: "List the commands you started that are still running, in any of your sessions.\n\
+                           Each row: job id, running time, user@target, and the line as typed.",
+    ls_help_rkill_detail: "Stop the running command with job id JOB_ID, as rjobs lists it.\n\
+                           For a command Ctrl-C does not stop, or one running in another of your sessions:\n\
+                           open a new ssh session, run rjobs, then rkill [JOB_ID].\n\
+                           It does not really kill the command on the target: it only stops the client session running it, so the command may keep running there.",
     r_unknown_command: "unknown command",
     r_not_allowed: "arguments not allowed",
     r_breaks_quoting: "arguments would break the command's quoting",

@@ -9,12 +9,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The built-ins, with the usage line help shows for each.
-const BUILTINS: [(&str, &str); 4] = [
+const BUILTINS: [(&str, &str); 6] = [
     ("help", "help [COMMAND]"),
     ("cd", "cd [DIR]"),
     ("pwd", "pwd"),
+    ("rjobs", "rjobs"),
+    ("rkill", "rkill [JOB_ID]"),
     ("exit", "exit"),
 ];
+
+/// The usage line help shows for the built-in `name`.
+fn builtin_usage(name: &str) -> &'static str {
+    let (_, usage) = BUILTINS.iter().find(|(n, _)| *n == name).unwrap();
+    usage
+}
 
 /// The command sets a user holds on one binding, merged.
 pub(crate) struct Commands {
@@ -40,6 +48,10 @@ pub(crate) enum Line {
     Help(Option<String>),
     Cd(Cd),
     Pwd,
+    /// `rjobs`
+    Jobs,
+    /// `rkill [JOB_ID]`
+    Kill(u64),
     Exit,
     Run {
         alias: String,
@@ -207,10 +219,7 @@ impl Commands {
         let Some((&first, args)) = words.split_first() else {
             return Ok(Line::Empty);
         };
-        let usage = |name: &str| {
-            let (_, usage) = BUILTINS.iter().find(|(n, _)| *n == name).unwrap();
-            Refusal::Usage(usage)
-        };
+        let usage = |name: &str| Refusal::Usage(builtin_usage(name));
         match first {
             "help" => match args {
                 [] => return Ok(Line::Help(None)),
@@ -231,6 +240,16 @@ impl Commands {
             "pwd" => return Err(usage("pwd")),
             "exit" if args.is_empty() => return Ok(Line::Exit),
             "exit" => return Err(usage("exit")),
+            "rjobs" if args.is_empty() => return Ok(Line::Jobs),
+            "rjobs" => return Err(usage("rjobs")),
+            "rkill" => {
+                return match args {
+                    [] => Err(usage("rkill")),
+                    [n] => job_number(n)
+                        .map_or_else(|| Err(usage("rkill")), |number| Ok(Line::Kill(number))),
+                    _ => Err(usage("rkill")),
+                };
+            }
             _ => {}
         }
         if self.duplicates.contains_key(first) {
@@ -277,6 +296,8 @@ impl Commands {
                     "help" => tr.ls_help_help,
                     "cd" => tr.ls_help_cd,
                     "pwd" => tr.ls_help_pwd,
+                    "rjobs" => tr.ls_help_rjobs,
+                    "rkill" => tr.ls_help_rkill,
                     _ => tr.ls_help_exit,
                 };
                 (usage.to_string(), description.to_owned())
@@ -322,10 +343,19 @@ impl Commands {
     }
 
     /// `help ALIAS`, in the layout of `--help`: name, description, usage
-    /// lines, options. `None` for an alias that does not run here.
+    /// lines, options. `None` for an alias that does not run here. The
+    /// built-ins show their usage alone, except `rjobs` and `rkill`, which
+    /// add what their one line in the listing leaves out.
     pub(crate) fn help_for(&self, alias: &str, tr: &Strings) -> Option<Vec<String>> {
         if let Some((_, usage)) = BUILTINS.iter().find(|(n, _)| *n == alias) {
-            return Some(vec![usage.to_string()]);
+            let detail = match alias {
+                "rjobs" => tr.ls_help_rjobs_detail,
+                "rkill" => tr.ls_help_rkill_detail,
+                _ => return Some(vec![usage.to_string()]),
+            };
+            let mut out = vec![usage.to_string(), String::new()];
+            out.extend(detail.split('\n').map(str::to_owned));
+            return Some(out);
         }
         let &i = self.owner.get(alias)?;
         let help = self.sets[i].policy.help(alias)?;
@@ -343,6 +373,35 @@ impl Commands {
             out.push(format!("  {}", help.options.join(", ")));
         }
         Some(out)
+    }
+}
+
+/// `rkill`'s argument: a plain run of ASCII digits, no sign, no
+/// punctuation. `None` for anything else, and for a number too large for
+/// a job to have.
+fn job_number(word: &str) -> Option<u64> {
+    if !word.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    word.parse().ok()
+}
+
+/// One line typed at the `>` prompt, where there are no command sets:
+/// only the job built-ins mean anything there, and anything else is a
+/// target name. `Ok(None)` for a target name, a lex error included.
+pub(crate) fn job_builtin(line: &str) -> Result<Option<Line>, &'static str> {
+    let Ok(words) = lex::split_words(line) else {
+        return Ok(None);
+    };
+    match words.as_slice() {
+        ["rjobs"] => Ok(Some(Line::Jobs)),
+        ["rjobs", ..] => Err(builtin_usage("rjobs")),
+        ["rkill", n] => job_number(n).map_or_else(
+            || Err(builtin_usage("rkill")),
+            |number| Ok(Some(Line::Kill(number))),
+        ),
+        ["rkill", ..] => Err(builtin_usage("rkill")),
+        _ => Ok(None),
     }
 }
 
@@ -459,10 +518,31 @@ mod tests {
             c.parse("cd /var/log", "/"),
             Ok(Line::Cd(Cd::Dir("/var/log".into())))
         );
+        assert_eq!(c.parse("rjobs", "/"), Ok(Line::Jobs));
+        assert_eq!(c.parse("rkill 3", "/"), Ok(Line::Kill(3)));
+        assert_eq!(c.parse("rkill 03", "/"), Ok(Line::Kill(3)));
+        for bad in ["rjobs 1", "rkill", "rkill x", "rkill +1", "rkill 1 2"] {
+            assert!(c.parse(bad, "/").is_err(), "{bad}");
+        }
         assert_eq!(c.parse("pwd x", "/"), Err(Refusal::Usage("pwd")));
         assert_eq!(c.parse("cd a b", "/"), Err(Refusal::Usage("cd [DIR]")));
         // Quotes in the middle of a word are not a directory name.
         assert!(c.parse("cd a'b'", "/").is_err());
+    }
+
+    /// The `>` prompt has no command sets to ask: only the job built-ins
+    /// mean anything there, and anything else is a target name.
+    #[test]
+    fn the_job_builtins_work_at_the_top_prompt() {
+        assert_eq!(job_builtin("rjobs"), Ok(Some(Line::Jobs)));
+        assert_eq!(job_builtin("rkill 2"), Ok(Some(Line::Kill(2))));
+        assert_eq!(job_builtin("rjobs 1"), Err("rjobs"));
+        assert_eq!(job_builtin("df"), Ok(None));
+        assert_eq!(job_builtin(""), Ok(None));
+        // A line that cannot be read as words is a target name, not an error.
+        assert_eq!(job_builtin("'x"), Ok(None));
+        assert_eq!(job_builtin("rkill"), Err("rkill [JOB_ID]"));
+        assert_eq!(job_builtin("rkill x"), Err("rkill [JOB_ID]"));
     }
 
     #[test]
@@ -598,6 +678,44 @@ mod tests {
         assert_eq!(c.help_for("rm", tr()), None);
     }
 
+    /// `help rjobs` and `help rkill` say more than the listing's one line:
+    /// what a row means, when to reach for `rkill`, and what `rkill` does
+    /// not do — it stops the session, not the command on the target. No
+    /// bookkeeping behind the list, no restating what the command answers.
+    /// One line per element, as `help_for` promises its callers.
+    #[test]
+    fn help_for_the_job_builtins_explains_them() {
+        let c = Commands::new(vec![ops()]);
+        for (name, usage) in [("rjobs", "rjobs"), ("rkill", "rkill [JOB_ID]")] {
+            let lines = c.help_for(name, tr()).unwrap();
+            assert_eq!(lines[0], usage, "{name}");
+            assert_eq!(lines[1], "", "{name}");
+            assert!(lines.len() > 3, "{name}: {lines:?}");
+            assert!(lines.iter().all(|l| !l.contains('\n')), "{lines:?}");
+        }
+        let rjobs = c.help_for("rjobs", tr()).unwrap().join("\n");
+        for want in ["still running", "job id"] {
+            assert!(rjobs.contains(want), "{want:?} not in\n{rjobs}");
+        }
+        for gone in ["never reused", "restart"] {
+            assert!(!rjobs.contains(gone), "{gone:?} still in\n{rjobs}");
+        }
+        let rkill = c.help_for("rkill", tr()).unwrap().join("\n");
+        for want in [
+            "Ctrl-C",
+            "rjobs",
+            "does not really kill",
+            "client session",
+            "may keep running",
+        ] {
+            assert!(rkill.contains(want), "{want:?} not in\n{rkill}");
+        }
+        assert!(!rkill.contains("No such job"), "{rkill}");
+        // The other built-ins keep their one line.
+        assert_eq!(c.help_for("pwd", tr()).unwrap(), ["pwd"]);
+        assert_eq!(c.help_for("exit", tr()).unwrap(), ["exit"]);
+    }
+
     /// Help names aliases only: nothing of `exec` or hidden text shows.
     #[test]
     fn help_never_shows_exec() {
@@ -628,6 +746,8 @@ mod tests {
             "  cat",
             "Built-in:",
             "  help [COMMAND]  List the commands",
+            "  rjobs           List your running commands, from any session",
+            "  rkill [JOB_ID]",
             "cd may enter:",
             "  your home directory",
             "  /var/log(/.*)?",
