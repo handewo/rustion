@@ -1068,6 +1068,29 @@ mod tests {
         }
     }
 
+    /// The pipeline and chain refusals are stored as their own reasons, so a
+    /// log reader can tell them from a plain refusal.
+    #[test]
+    fn pipeline_refusals_are_stored_and_read_back() {
+        for (reason, stored, shown) in [
+            (DenyReason::NotInPipeline, "not_in_pipeline", "not allowed in a pipeline"),
+            (DenyReason::EmptyCommand, "empty_command", "empty command"),
+            (DenyReason::PtyNotFirst, "pty_not_first", "needs a terminal and must come first"),
+        ] {
+            let row = Audit::CommandDenied {
+                target: "root@web1(b1)".into(),
+                line: "df | false".into(),
+                reason,
+            }
+            .encode();
+            assert!(row.contains(&format!(r#""reason":"{stored}""#)), "{row}");
+            assert_eq!(
+                render(&row, Lang::En.strings()),
+                format!(r#"Refused "df | false" on root@web1(b1): {shown}"#)
+            );
+        }
+    }
+
     /// A long command line is cut like a long path, and the reason, an enum
     /// value, survives whole.
     #[test]

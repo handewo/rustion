@@ -44,13 +44,21 @@ struct CommandConfig {
     pty: bool,
     #[serde(default)]
     stdin: bool,
+    /// May read from another command: may stand anywhere but first in a `|`
+    /// pipeline.
+    #[serde(default)]
+    pipein: bool,
+    /// May feed another command: may stand anywhere but last in a pipeline.
+    #[serde(default)]
+    pipeout: bool,
 }
 
 /// Names the limited shell answers itself. A command set cannot define them.
 pub const RESERVED_ALIASES: &[&str] = &["help", "cd", "pwd", "exit"];
 
-/// Longest input line accepted, in bytes.
-const MAX_LINE_LEN: usize = 4096;
+/// Longest input line accepted, in bytes. The limited shell holds the whole
+/// line to it, whatever its segments.
+pub const MAX_LINE_LEN: usize = 4096;
 
 #[derive(Debug)]
 struct Entry {
@@ -61,6 +69,8 @@ struct Entry {
     description: String,
     pty: bool,
     stdin: bool,
+    pipein: bool,
+    pipeout: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +146,11 @@ pub struct Approved {
     pub pty: bool,
     /// Forward the user's input to the command.
     pub stdin: bool,
+    /// May read from another command: may stand anywhere but first in a `|`
+    /// pipeline.
+    pub pipein: bool,
+    /// May feed another command: may stand anywhere but last in a pipeline.
+    pub pipeout: bool,
 }
 
 /// What `help ALIAS` shows: nothing of `exec` or of hidden text.
@@ -178,6 +193,9 @@ impl Policy {
             if !is_valid_alias(&c.alias) {
                 return Err(ConfigError::InvalidAlias(c.alias));
             }
+            if c.pty && (c.pipein || c.pipeout) {
+                return Err(ConfigError::PtyWithPipe(c.alias));
+            }
             let command = Command::new(&c.args_list, &c.options, &registry).map_err(|source| {
                 ConfigError::Template {
                     alias: c.alias.clone(),
@@ -195,6 +213,8 @@ impl Policy {
                 description: c.description,
                 pty: c.pty,
                 stdin: c.stdin,
+                pipein: c.pipein,
+                pipeout: c.pipeout,
             };
             if commands.insert(c.alias.clone(), entry).is_some() {
                 return Err(ConfigError::DuplicateAlias(c.alias));
@@ -260,6 +280,8 @@ impl Policy {
             template: verified.template.to_owned(),
             pty: entry.pty,
             stdin: entry.stdin,
+            pipein: entry.pipein,
+            pipeout: entry.pipeout,
         })
     }
 }
@@ -475,6 +497,44 @@ mod tests {
         assert_eq!(flags("htop"), (true, true));
         assert_eq!(flags("top"), (true, false));
         assert_eq!(flags("df"), (false, false));
+    }
+
+    #[test]
+    fn pipe_flags_are_per_command() {
+        let policy = load(json!({ "commands": [
+            { "exec": "/usr/bin/df -h", "alias": "df", "pipeout": true },
+            { "exec": "/usr/bin/grep {{args}}", "alias": "grep",
+              "argsList": ["{{name:PATTERN}}"], "pipein": true },
+            { "exec": "/usr/bin/sort {{args}}", "alias": "sort", "argsList": [""],
+              "pipein": true, "pipeout": true },
+            { "exec": "/usr/bin/uptime", "alias": "uptime" },
+        ] }));
+        let flags = |line: &str| {
+            let ok = policy.check(line, "/").unwrap();
+            (ok.pipein, ok.pipeout)
+        };
+        assert_eq!(flags("df"), (false, true));
+        // `{{name}}` takes two characters or more.
+        assert_eq!(flags("grep home"), (true, false));
+        assert_eq!(flags("sort"), (true, true));
+        // Both off by default: nothing is granted until an admin sets them.
+        assert_eq!(flags("uptime"), (false, false));
+    }
+
+    #[test]
+    fn pty_cannot_be_combined_with_a_pipe_flag() {
+        // A pipeline never has a pty, so the flag could never be honoured:
+        // refused at load, as a bad template is.
+        for flag in ["pipein", "pipeout"] {
+            let mut command = json!({ "exec": "/usr/bin/htop", "alias": "htop", "pty": true });
+            command[flag] = json!(true);
+            assert_eq!(
+                load_err(json!({ "commands": [command] })).to_string(),
+                "command `htop`: `pty` cannot be combined with pipeline"
+            );
+        }
+        // `stdin` with `pipein` is no error: downstream, the pipe is its input.
+        one(json!({ "exec": "/bin/cat", "alias": "cat", "stdin": true, "pipein": true }));
     }
 
     #[test]

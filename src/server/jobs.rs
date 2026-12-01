@@ -226,10 +226,11 @@ mod tests {
             timeout(Duration::from_millis(100), r1.recv()).await,
             Ok(Some(()))
         ));
-        assert!(matches!(
-            timeout(Duration::from_millis(100), r2.recv()).await,
-            Err(_)
-        ));
+        assert!(
+            timeout(Duration::from_millis(100), r2.recv())
+                .await
+                .is_err()
+        );
         drop((g1, g2));
     }
 
@@ -240,10 +241,11 @@ mod tests {
         let (one, mut r1) = jobs.register(user, "t", "one");
         let (two, mut r2) = jobs.register(user, "t", "two");
         assert!(jobs.kill(user, 1));
-        assert!(matches!(
-            timeout(Duration::from_millis(100), r2.recv()).await,
-            Err(_)
-        ));
+        assert!(
+            timeout(Duration::from_millis(100), r2.recv())
+                .await
+                .is_err()
+        );
         assert!(matches!(
             timeout(Duration::from_millis(100), r1.recv()).await,
             Ok(Some(()))
@@ -280,13 +282,15 @@ mod tests {
     /// nothing below a second is worth a glance at a list.
     #[test]
     fn an_age_shows_the_two_units_that_matter() {
-        let age = |elapsed: Duration| JobView {
-            number: 1,
-            target: String::new(),
-            line: String::new(),
-            elapsed,
-        }
-        .age();
+        let age = |elapsed: Duration| {
+            JobView {
+                number: 1,
+                target: String::new(),
+                line: String::new(),
+                elapsed,
+            }
+            .age()
+        };
         assert_eq!(age(Duration::new(0, 748_591_783)), "748ms");
         assert_eq!(age(Duration::from_secs(2)), "2s");
         assert_eq!(age(Duration::from_secs(59)), "59s");

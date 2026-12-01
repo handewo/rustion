@@ -519,11 +519,16 @@ strings! {
     ls_not_started,
     /// `{number}`
     ls_no_such_job,
+    /// `{name}`
+    ls_not_in_pipeline,
+    /// `{name}`
+    ls_pty_not_first,
     ls_commands,
     ls_builtins,
     ls_none,
     ls_cd_allowed,
     ls_cd_home,
+    ls_pipe_hint,
     ls_usage,
     ls_options,
     ls_help_help,
@@ -545,6 +550,13 @@ strings! {
     r_duplicate_alias,
     r_cd_not_allowed,
     r_bad_usage,
+    r_empty_command,
+    /// `{op}`
+    r_empty_after,
+    /// `{op}`
+    r_empty_before,
+    r_not_in_pipeline,
+    r_pty_not_first,
 
     // Target selector.
     select_target,

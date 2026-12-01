@@ -1,7 +1,9 @@
 //! What one line typed at a target means: a built-in, a command from the
 //! granted sets, or a refusal. No I/O here, so every decision is testable.
 
-use crate::command::{Approved, LexError, Rejection, kind::normalize, lex};
+use crate::command::{
+    Approved, LexError, MAX_LINE_LEN, Rejection, kind::normalize, lex::{self, Op},
+};
 use crate::i18n::Strings;
 use crate::server::CompiledCommandSet;
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,14 @@ const BUILTINS: [(&str, &str); 6] = [
 fn builtin_usage(name: &str) -> &'static str {
     let (_, usage) = BUILTINS.iter().find(|(n, _)| *n == name).unwrap();
     usage
+}
+
+/// The set's own refusal, with the alias it names when it names one.
+fn rejected(alias: Option<&str>, rejection: Rejection) -> Refusal {
+    Refusal::Rejected {
+        alias: alias.map(str::to_owned),
+        rejection,
+    }
 }
 
 /// The command sets a user holds on one binding, merged.
@@ -53,12 +63,73 @@ pub(crate) enum Line {
     /// `rkill [JOB_ID]`
     Kill(u64),
     Exit,
-    Run {
-        alias: String,
-        /// The set the alias came from.
-        set: String,
-        approved: Approved,
-    },
+    /// One command, or a chain of them joined by `|`, `&&` or `||`, ready
+    /// to run.
+    Run(Chain),
+}
+
+/// One command of a pipeline: the alias as typed, the set it came from, and
+/// what the set makes of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Segment {
+    pub alias: String,
+    /// The set the alias came from.
+    pub set: String,
+    pub approved: Approved,
+}
+
+/// A line to run as one `exec`: one command, or several joined by `|`, `&&`
+/// or `||`, each checked as if typed alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Chain {
+    /// Each command with the operator before it, `None` for the first.
+    commands: Vec<(Option<Op>, Segment)>,
+}
+
+impl Chain {
+    /// The first command, whose `pty` and `stdin` the line runs with.
+    pub(crate) fn first(&self) -> &Segment {
+        &self.commands[0].1
+    }
+
+    /// What runs on the target: the commands' command lines, each as the
+    /// set's `exec` renders it, joined by the operators as typed. Never
+    /// shown to the user.
+    pub(crate) fn command_line(&self) -> String {
+        let mut line = String::new();
+        for (op, s) in &self.commands {
+            if let Some(op) = op {
+                line.push(' ');
+                line.push_str(op.as_str());
+                line.push(' ');
+            }
+            line.push_str(&s.approved.command_line);
+        }
+        line
+    }
+
+    /// The commands' sets, each named once, in order of first appearance.
+    pub(crate) fn set(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for (_, s) in &self.commands {
+            if !names.contains(&s.set.as_str()) {
+                names.push(&s.set);
+            }
+        }
+        names.join("|")
+    }
+
+    /// A chain runs with the first command's pty and stdin: it is what
+    /// reads the terminal. A command with a pty never gets a pipe flag and
+    /// never stands but first, so a chain of two or more has one only when
+    /// the first command does.
+    pub(crate) fn pty(&self) -> bool {
+        self.first().approved.pty
+    }
+
+    pub(crate) fn stdin(&self) -> bool {
+        self.first().approved.stdin
+    }
 }
 
 /// Why a line was refused.
@@ -95,6 +166,9 @@ pub(crate) enum DenyReason {
     DuplicateAlias,
     CdNotAllowed,
     BadUsage,
+    EmptyCommand,
+    NotInPipeline,
+    PtyNotFirst,
 }
 
 impl DenyReason {
@@ -108,6 +182,9 @@ impl DenyReason {
             DenyReason::DuplicateAlias => tr.r_duplicate_alias,
             DenyReason::CdNotAllowed => tr.r_cd_not_allowed,
             DenyReason::BadUsage => tr.r_bad_usage,
+            DenyReason::EmptyCommand => tr.r_empty_command,
+            DenyReason::NotInPipeline => tr.r_not_in_pipeline,
+            DenyReason::PtyNotFirst => tr.r_pty_not_first,
         }
     }
 }
@@ -121,6 +198,9 @@ impl Refusal {
                 Rejection::TooLong(_) => DenyReason::TooLong,
                 Rejection::NotAllowed => DenyReason::NotAllowed,
                 Rejection::BreaksQuoting => DenyReason::BreaksQuoting,
+                Rejection::EmptyAfter(_) | Rejection::EmptyBefore(_) => DenyReason::EmptyCommand,
+                Rejection::NotInPipeline => DenyReason::NotInPipeline,
+                Rejection::PtyNotFirst => DenyReason::PtyNotFirst,
             },
             Refusal::Duplicate(_) => DenyReason::DuplicateAlias,
             Refusal::Usage(_) => DenyReason::BadUsage,
@@ -132,7 +212,11 @@ impl Refusal {
         match self {
             Refusal::Rejected { rejection, .. } => match rejection {
                 Rejection::Empty | Rejection::UnknownCommand(_) => EXIT_NOT_FOUND,
-                Rejection::Lex(_) => EXIT_BAD_LINE,
+                // A line that cannot be read as a command, an empty command
+                // in a chain included.
+                Rejection::Lex(_) | Rejection::EmptyAfter(_) | Rejection::EmptyBefore(_) => {
+                    EXIT_BAD_LINE
+                }
                 _ => EXIT_NOT_ALLOWED,
             },
             Refusal::Duplicate(_) => EXIT_NOT_ALLOWED,
@@ -152,6 +236,30 @@ impl Refusal {
                 alias: Some(alias),
                 rejection: Rejection::NotAllowed,
             } => fill!(tr.ls_not_allowed, name = alias),
+            Refusal::Rejected {
+                alias: Some(alias),
+                rejection: Rejection::NotInPipeline,
+            } => fill!(tr.ls_not_in_pipeline, name = alias),
+            Refusal::Rejected {
+                alias: Some(alias),
+                rejection: Rejection::PtyNotFirst,
+            } => fill!(tr.ls_pty_not_first, name = alias),
+            // The stored reason is the same for both; the operator named is
+            // what the user needs to fix the line.
+            Refusal::Rejected {
+                rejection: Rejection::EmptyAfter(op),
+                ..
+            } => fill!(
+                tr.ls_refused,
+                reason = fill!(tr.r_empty_after, op = op.as_str())
+            ),
+            Refusal::Rejected {
+                rejection: Rejection::EmptyBefore(op),
+                ..
+            } => fill!(
+                tr.ls_refused,
+                reason = fill!(tr.r_empty_before, op = op.as_str())
+            ),
             Refusal::Rejected { .. } => fill!(tr.ls_refused, reason = self.reason().text(tr)),
             Refusal::Duplicate(alias) => fill!(tr.ls_duplicate_alias, name = alias),
             Refusal::Usage(usage) => fill!(tr.ls_usage_is, usage = usage),
@@ -211,10 +319,20 @@ impl Commands {
 
     /// Read one line typed at a target whose working directory is `pwd`.
     pub(crate) fn parse(&self, line: &str, pwd: &str) -> Result<Line, Refusal> {
-        let rejected = |alias: Option<&str>, rejection| Refusal::Rejected {
-            alias: alias.map(str::to_owned),
-            rejection,
+        // The bound is on the whole line, whatever its commands.
+        if line.len() > MAX_LINE_LEN {
+            return Err(rejected(None, Rejection::TooLong(MAX_LINE_LEN)));
+        }
+        let pieces =
+            lex::split_chain(line).map_err(|e| rejected(None, Rejection::Lex(e)))?;
+        let [one] = pieces[..] else {
+            return self.parse_chain(&pieces, pwd);
         };
+        self.parse_one(one.1, pwd)
+    }
+
+    /// A line with no operator outside quotes: a built-in, or one command.
+    fn parse_one(&self, line: &str, pwd: &str) -> Result<Line, Refusal> {
         let words = lex::split_words(line).map_err(|e| rejected(None, Rejection::Lex(e)))?;
         let Some((&first, args)) = words.split_first() else {
             return Ok(Line::Empty);
@@ -252,22 +370,66 @@ impl Commands {
             }
             _ => {}
         }
-        if self.duplicates.contains_key(first) {
-            return Err(Refusal::Duplicate(first.to_owned()));
+        self.granted(first, line, pwd)
+            .map(|s| Line::Run(Chain { commands: vec![(None, s)] }))
+    }
+
+    /// A line of two or more commands joined by `|`, `&&` or `||`. Each goes
+    /// through the sets as if typed alone — built-ins run nowhere here.
+    /// Around a `|` the command before must hold `pipeout` and the one after
+    /// `pipein`, the first lacking it reported; a `pty` command must come
+    /// first, for want of a terminal elsewhere. The first command that fails
+    /// is the one reported.
+    fn parse_chain(&self, pieces: &[(Option<Op>, &str)], pwd: &str) -> Result<Line, Refusal> {
+        let mut commands: Vec<(Option<Op>, Segment)> = Vec::with_capacity(pieces.len());
+        for (i, (op, piece)) in pieces.iter().enumerate() {
+            let words =
+                lex::split_words(piece).map_err(|e| rejected(None, Rejection::Lex(e)))?;
+            let Some((&first, _)) = words.split_first() else {
+                return Err(rejected(None, match op {
+                    Some(op) => Rejection::EmptyAfter(*op),
+                    // Only the first command has no operator before it; it
+                    // has one after, or the line would not be a chain.
+                    None => Rejection::EmptyBefore(pieces[i + 1].0.expect("operator after")),
+                }));
+            };
+            let granted = self.granted(first, piece, pwd)?;
+            if *op == Some(Op::Pipe) {
+                let before = &commands[i - 1].1;
+                if !before.approved.pipeout {
+                    return Err(rejected(Some(before.alias.as_str()), Rejection::NotInPipeline));
+                }
+                if !granted.approved.pipein {
+                    return Err(rejected(Some(first), Rejection::NotInPipeline));
+                }
+            }
+            if i > 0 && granted.approved.pty {
+                return Err(rejected(Some(first), Rejection::PtyNotFirst));
+            }
+            commands.push((*op, granted));
         }
-        let Some(&i) = self.owner.get(first) else {
+        Ok(Line::Run(Chain { commands }))
+    }
+
+    /// The alias `alias`, the first word of `segment`, checked through its
+    /// set against the whole segment: what a typed-alone line goes through.
+    fn granted(&self, alias: &str, segment: &str, pwd: &str) -> Result<Segment, Refusal> {
+        if self.duplicates.contains_key(alias) {
+            return Err(Refusal::Duplicate(alias.to_owned()));
+        }
+        let Some(&i) = self.owner.get(alias) else {
             return Err(rejected(
-                Some(first),
-                Rejection::UnknownCommand(first.to_owned()),
+                Some(alias),
+                Rejection::UnknownCommand(alias.to_owned()),
             ));
         };
         let set = &self.sets[i];
         let approved = set
             .policy
-            .check(line, pwd)
-            .map_err(|r| rejected(Some(first), r))?;
-        Ok(Line::Run {
-            alias: first.to_owned(),
+            .check(segment, pwd)
+            .map_err(|r| rejected(Some(alias), r))?;
+        Ok(Segment {
+            alias: alias.to_owned(),
             set: set.name.clone(),
             approved,
         })
@@ -339,6 +501,8 @@ impl Commands {
         out.push(tr.ls_cd_allowed.to_owned());
         out.push(format!("  {}", tr.ls_cd_home));
         out.extend(cd.iter().map(|p| format!("  {p}")));
+        out.push(String::new());
+        out.push(tr.ls_pipe_hint.to_owned());
         out
     }
 
@@ -463,11 +627,18 @@ mod tests {
             json!({
                 "commands": [
                     { "alias": "sort", "exec": "/usr/bin/sort {{args}}", "argsList": [""],
-                      "options": ["-h", "-n", "-i", "-rn"], "description": "sort lines of text files" },
+                      "options": ["-h", "-n", "-i", "-rn"], "pipein": true,
+                      "description": "sort lines of text files" },
                     { "alias": "systemctl", "exec": "/usr/bin/systemctl {{args}}", "argsList": [
                         "start {{name:NAME}}", "status {{name:NAME:o}}",
                       ], "description": "Control the systemd system and service manager" },
-                    { "alias": "cat", "exec": "/usr/bin/cat {{args}}", "argsList": ["{{anypath:FILE}}"] },
+                    { "alias": "cat", "exec": "/usr/bin/cat {{args}}",
+                      "argsList": ["", "{{anypath:FILE}}"], "pipein": true, "pipeout": true, "stdin": true },
+                    { "alias": "grep", "exec": "/usr/bin/grep {{args}}",
+                      "argsList": ["{{name:PATTERN}}", "{{text:PATTERN}}"],
+                      "pipein": true, "pipeout": true },
+                    { "alias": "sdu", "exec": "/usr/bin/du -d1 -h {{args}} | /usr/bin/sort -h",
+                      "argsList": ["{{anypath:DIR:m}}"], "pipeout": true },
                     { "alias": "htop", "exec": "/usr/bin/htop", "pty": true, "stdin": true },
                 ],
                 "cd": ["/var/log(/.*)?"],
@@ -479,9 +650,9 @@ mod tests {
         Lang::En.strings()
     }
 
-    fn run(commands: &Commands, line: &str, pwd: &str) -> Approved {
+    fn run(commands: &Commands, line: &str, pwd: &str) -> Chain {
         match commands.parse(line, pwd) {
-            Ok(Line::Run { approved, .. }) => approved,
+            Ok(Line::Run(run)) => run,
             other => panic!("{line}: {other:?}"),
         }
     }
@@ -549,17 +720,18 @@ mod tests {
     fn a_command_runs_as_its_set_says() {
         let c = Commands::new(vec![ops()]);
         let ok = run(&c, "systemctl status nginx", "/");
-        assert_eq!(ok.command_line, "/usr/bin/systemctl status nginx");
-        assert!(!ok.pty && !ok.stdin);
+        assert_eq!(ok.command_line(), "/usr/bin/systemctl status nginx");
+        assert!(!ok.pty() && !ok.stdin());
         assert_eq!(
-            run(&c, "systemctl status", "/").command_line,
+            run(&c, "systemctl status", "/").command_line(),
             "/usr/bin/systemctl status"
         );
         let htop = run(&c, "htop", "/");
-        assert!(htop.pty && htop.stdin);
+        assert!(htop.pty() && htop.stdin());
         match c.parse("sort -n", "/") {
-            Ok(Line::Run { alias, set, .. }) => {
-                assert_eq!((alias.as_str(), set.as_str()), ("sort", "ops"))
+            Ok(Line::Run(run)) => {
+                let first = run.first();
+                assert_eq!((first.alias.as_str(), first.set.as_str()), ("sort", "ops"));
             }
             other => panic!("{other:?}"),
         }
@@ -592,10 +764,183 @@ mod tests {
     }
 
     #[test]
+    fn a_pipeline_checks_each_command_and_joins_what_they_mean() {
+        let c = Commands::new(vec![ops()]);
+        let pipe = run(&c, "cat /etc/passwd | grep home | sort -n", "/");
+        assert_eq!(
+            pipe.command_line(),
+            "/usr/bin/cat /etc/passwd | /usr/bin/grep home | /usr/bin/sort -n"
+        );
+        assert_eq!(pipe.set(), "ops");
+        // A quoted pipe is one command's argument, not a split.
+        assert_eq!(run(&c, "grep 'a|b'", "/").command_line(), "/usr/bin/grep 'a|b'");
+        // An alias whose exec already holds a pipe joins as a shell reads it.
+        assert_eq!(
+            run(&c, "sdu /var | grep home", "/").command_line(),
+            "/usr/bin/du -d1 -h /var | /usr/bin/sort -h | /usr/bin/grep home"
+        );
+    }
+
+    #[test]
+    fn a_pipeline_takes_its_stdin_from_its_first_command_and_never_a_pty() {
+        let c = Commands::new(vec![ops()]);
+        let run = |line| run(&c, line, "/");
+        // `cat` reads the terminal; `grep` downstream does not make it.
+        assert!(run("cat | grep home").stdin());
+        // A `stdin` command downstream opens nothing: stdin follows the first.
+        assert!(!run("grep home | cat /etc/passwd").stdin());
+        assert!(!run("cat | grep home").pty());
+    }
+
+    #[test]
+    fn a_chain_refuses_what_a_typed_alone_line_refuses() {
+        let c = Commands::new(vec![ops()]);
+        let rejected = |alias: &str, r| Refusal::Rejected {
+            alias: Some(alias.into()),
+            rejection: r,
+        };
+        let err = |line| c.parse(line, "/").unwrap_err();
+        let msg = |line| err(line).message(tr());
+        // Each command checked as if typed alone; the first failing one is reported.
+        assert_eq!(err("cat /etc/passwd | sh"), rejected("sh", Rejection::UnknownCommand("sh".into())));
+        assert_eq!(err("cat /etc/passwd | grep"), rejected("grep", Rejection::NotAllowed));
+        assert_eq!(err("rjobs | grep home"), rejected("rjobs", Rejection::UnknownCommand("rjobs".into())));
+        assert_eq!(err("rjobs && grep home"), rejected("rjobs", Rejection::UnknownCommand("rjobs".into())));
+        // A command stands in a pipeline only where its flags say.
+        assert_eq!(msg("systemctl status nginx | grep home"), "systemctl: not allowed in a pipeline");
+        assert_eq!(msg("cat /etc/passwd | systemctl status nginx"), "systemctl: not allowed in a pipeline");
+        assert_eq!(err("systemctl status nginx | grep home").code(), EXIT_NOT_ALLOWED);
+        assert_eq!(err("systemctl status nginx | grep home").reason(), DenyReason::NotInPipeline);
+        // An empty command names the operator before it, or the one after when
+        // there is none before.
+        for (line, want) in [
+            ("cat |", "Refused: empty command after |"),
+            ("cat | | grep home", "Refused: empty command after |"),
+            ("cat | && grep home", "Refused: empty command after |"),
+            ("cat &&", "Refused: empty command after &&"),
+            ("| grep home", "Refused: empty command before |"),
+            ("&& grep home", "Refused: empty command before &&"),
+            ("|| grep home", "Refused: empty command before ||"),
+        ] {
+            assert_eq!(msg(line), want, "{line}");
+            assert_eq!(err(line).code(), EXIT_BAD_LINE, "{line}");
+            assert_eq!(err(line).reason(), DenyReason::EmptyCommand, "{line}");
+        }
+        // What would be an operator's companions are refused as the words they are.
+        for line in [
+            "cat |& grep home",
+            "cat | grep home; sh",
+            "cat | grep home > /etc/passwd",
+            "cat | grep home && sh",
+            "cat 'x | grep home",
+        ] {
+            assert!(c.parse(line, "/").is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_chain_checks_each_command_and_joins_what_they_mean() {
+        let c = Commands::new(vec![ops()]);
+        assert_eq!(
+            run(&c, "cat /etc/passwd | grep home && sort -n || cat /etc/hosts", "/")
+                .command_line(),
+            "/usr/bin/cat /etc/passwd | /usr/bin/grep home && /usr/bin/sort -n || /usr/bin/cat /etc/hosts"
+        );
+        // No flag is needed around && and ||: the commands share no stream.
+        assert_eq!(
+            run(&c, "systemctl status nginx && sort -n", "/").command_line(),
+            "/usr/bin/systemctl status nginx && /usr/bin/sort -n"
+        );
+        // A lone sort, no pipe flag, after a pipe it is no part of.
+        assert_eq!(
+            run(&c, "cat | grep home && sort -n", "/").command_line(),
+            "/usr/bin/cat | /usr/bin/grep home && /usr/bin/sort -n"
+        );
+        // Glued operators split as a shell reads them.
+        assert_eq!(
+            run(&c, "cat&&sort -n", "/").command_line(),
+            "/usr/bin/cat && /usr/bin/sort -n"
+        );
+    }
+
+    #[test]
+    fn a_lone_ampersand_is_a_word() {
+        let c = Commands::new(vec![ops()]);
+        let err = |line| c.parse(line, "/").unwrap_err();
+        // `|&` is a pipe, then a word starting with `&`.
+        assert_eq!(
+            err("cat |& grep home"),
+            Refusal::Rejected {
+                alias: Some("&".into()),
+                rejection: Rejection::UnknownCommand("&".into()),
+            }
+        );
+        // Alone, `&` is neither a split nor a lex error: the set refuses it.
+        assert_eq!(
+            err("cat & grep home"),
+            Refusal::Rejected {
+                alias: Some("cat".into()),
+                rejection: Rejection::NotAllowed,
+            }
+        );
+    }
+
+    #[test]
+    fn a_pty_command_must_come_first() {
+        let c = Commands::new(vec![ops()]);
+        let err = |line| c.parse(line, "/").unwrap_err();
+        for line in ["cat && htop", "sort -n || htop"] {
+            assert_eq!(err(line).message(tr()), "htop: needs a terminal and must come first", "{line}");
+            assert_eq!(err(line).code(), EXIT_NOT_ALLOWED, "{line}");
+            assert_eq!(err(line).reason(), DenyReason::PtyNotFirst, "{line}");
+        }
+        // After a pipe it is not allowed in a pipeline, as before.
+        assert_eq!(err("cat | htop").message(tr()), "htop: not allowed in a pipeline");
+        // First, it runs, and the line takes its pty and stdin.
+        let first = run(&c, "htop && cat /etc/passwd", "/");
+        assert!(first.pty() && first.stdin());
+    }
+
+    #[test]
+    fn a_line_is_bounded_whole_whatever_its_segments() {
+        let c = Commands::new(vec![ops()]);
+        let (a, b) = ("a".repeat(3000), "b".repeat(3000));
+        // Each side fits the bound; together they do not.
+        assert_eq!(
+            c.parse(&format!("cat /{a} | cat /{b}"), "/").unwrap_err(),
+            Refusal::Rejected {
+                alias: None,
+                rejection: Rejection::TooLong(MAX_LINE_LEN),
+            }
+        );
+    }
+
+    #[test]
+    fn the_audit_names_each_set_once() {
+        let net = set("net", json!({ "commands": [
+            { "alias": "wc", "exec": "/usr/bin/wc -l", "pipein": true, "pipeout": true },
+        ] }));
+        let c = Commands::new(vec![ops(), net]);
+        let pipe = run(&c, "cat /etc/passwd | wc | grep home", "/");
+        assert_eq!(pipe.set(), "ops|net");
+        assert_eq!(
+            pipe.command_line(),
+            "/usr/bin/cat /etc/passwd | /usr/bin/wc -l | /usr/bin/grep home"
+        );
+        assert_eq!(run(&c, "cat | grep home", "/").set(), "ops");
+        let chain = run(&c, "cat /etc/passwd | wc && grep home", "/");
+        assert_eq!(chain.set(), "ops|net");
+        assert_eq!(
+            chain.command_line(),
+            "/usr/bin/cat /etc/passwd | /usr/bin/wc -l && /usr/bin/grep home"
+        );
+    }
+
+    #[test]
     fn relative_paths_resolve_against_the_working_directory() {
         let c = Commands::new(vec![ops()]);
         assert_eq!(
-            run(&c, "cat syslog", "/var/log").command_line,
+            run(&c, "cat syslog", "/var/log").command_line(),
             "/usr/bin/cat syslog"
         );
         assert_eq!(Commands::resolve("/var/log", "nginx/.."), "/var/log");
@@ -651,8 +996,14 @@ mod tests {
             c.duplicates().get("sort").map(Vec::as_slice),
             Some(&["ops".to_string(), "other".to_string()][..])
         );
-        assert_eq!(run(&c, "df", "/").command_line, "/usr/bin/df -h");
-        assert_eq!(run(&c, "htop", "/").command_line, "/usr/bin/htop");
+        assert_eq!(run(&c, "df", "/").command_line(), "/usr/bin/df -h");
+        assert_eq!(run(&c, "htop", "/").command_line(), "/usr/bin/htop");
+        // As a segment too: `grep` stands first on its `pipeout`, and `sort`
+        // is refused exactly as it is alone.
+        assert_eq!(
+            c.parse("grep home | sort", "/"),
+            Err(Refusal::Duplicate("sort".into()))
+        );
         assert!(!c.completions().contains(&"sort".to_string()));
         assert!(!c.help(tr()).iter().any(|l| l.contains("sort")));
         assert_eq!(c.help_for("sort", tr()), None);
@@ -754,6 +1105,11 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want:?} not in\n{text}");
         }
+        // Last, after `cd`: how commands may be joined.
+        assert!(
+            text.ends_with("Commands may be joined with |, && or ||: each must be allowed."),
+            "{text}"
+        );
     }
 
     #[test]

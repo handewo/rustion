@@ -4,6 +4,7 @@
 //! a command set is saved or loaded. A [`Rejection`] is the per-line verdict for
 //! a user's input.
 
+use super::lex::Op;
 use thiserror::Error;
 
 /// The user's line contains a quote that is never closed.
@@ -102,6 +103,11 @@ pub enum ConfigError {
     /// Aliases are `[A-Za-z0-9._+-]`, not starting with `-`.
     #[error("invalid alias `{0}`")]
     InvalidAlias(String),
+    /// A pipeline never has a pty: its output is a pipe. Were the command
+    /// allowed both, `alias | next` would fail on the target for want of a
+    /// terminal, and only when a user typed it.
+    #[error("command `{0}`: `pty` cannot be combined with pipeline")]
+    PtyWithPipe(String),
 }
 
 /// Why a user's line was refused.
@@ -120,4 +126,17 @@ pub enum Rejection {
     /// The arguments would close or expand inside a quote in `exec`.
     #[error("arguments would break the command's quoting")]
     BreaksQuoting,
+    /// An operator with nothing, or only whitespace, after it: `df |`, `df &&`.
+    #[error("empty command after {0}")]
+    EmptyAfter(Op),
+    /// An operator with nothing, or only whitespace, before it: `| df`, `&& df`.
+    #[error("empty command before {0}")]
+    EmptyBefore(Op),
+    /// A `|` before or after the command that `pipein`/`pipeout` have not
+    /// granted.
+    #[error("not allowed in a pipeline")]
+    NotInPipeline,
+    /// A `pty` command somewhere but first: it would run without a terminal.
+    #[error("needs a terminal and must come first")]
+    PtyNotFirst,
 }

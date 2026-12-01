@@ -207,6 +207,14 @@ impl ru_server::Handler for Target {
                 session.data(channel, Bytes::from_static(b"disk\n"))?;
                 finish(session, channel, 0)
             }
+            // The target's shell reads the pipeline the bastion joined.
+            "/usr/bin/df -h | /usr/bin/grep home" => {
+                session.data(channel, Bytes::from_static(b"disk\n"))?;
+                finish(session, channel, 0)
+            }
+            // After `&&` a command needs no pipe flag: it runs, and its
+            // status is the line's.
+            "/usr/bin/df -h && /bin/false" => finish(session, channel, 3),
             "/bin/rmdir /var/log/gone" => {
                 self.dirs().remove("/var/log/gone");
                 finish(session, channel, 0)
@@ -543,7 +551,7 @@ mod through_the_bastion {
     use std::sync::Arc;
     use std::time::Duration;
 
-    const CONFIG: &str = r#"{"commands":[{"alias":"code125","exec":"/usr/bin/code125","description":"Exits 125"},{"alias":"df","exec":"/usr/bin/df -h","description":"Disk usage"},{"alias":"false","exec":"/bin/false","description":"Fails"},{"alias":"hang","exec":"/bin/hang","description":"Hangs"},{"alias":"rmdir","exec":"/bin/rmdir /var/log/gone","description":"Deletes /var/log/gone"}],"cd":["/var/log(/.*)?"]}"#;
+    const CONFIG: &str = r#"{"commands":[{"alias":"code125","exec":"/usr/bin/code125","description":"Exits 125"},{"alias":"df","exec":"/usr/bin/df -h","description":"Disk usage","pipeout":true},{"alias":"false","exec":"/bin/false","description":"Fails"},{"alias":"grep","exec":"/usr/bin/grep {{args}}","argsList":["{{name:PATTERN}}"],"pipein":true,"description":"Filters lines"},{"alias":"hang","exec":"/bin/hang","description":"Hangs"},{"alias":"rmdir","exec":"/bin/rmdir /var/log/gone","description":"Deletes /var/log/gone"}],"cd":["/var/log(/.*)?"]}"#;
 
     async fn policy(server: &BastionServer, admin: Uuid, v0: Uuid, v1: Uuid, v2: Uuid) {
         server
@@ -909,6 +917,76 @@ mod through_the_bastion {
         for event in ["command_shell", "command_ran", "command_denied"] {
             assert!(rows.iter().any(|r| r.contains(event)), "{event}: {rows:?}");
         }
+    }
+
+    /// `df | grep home`, `df && false`: each command checked as if typed
+    /// alone, run as one exec on the target with each command replaced by
+    /// what its alias means, joined by the operators as typed. A command that
+    /// may not stand there, or is no command, is refused here and nothing
+    /// reaches the target.
+    #[tokio::test]
+    async fn a_chain_runs_as_one_exec_on_the_target() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) = target_with_commands(&server, f, luka).await;
+        server.reload_policies().await.unwrap();
+
+        let mut screen = connect_shell(&mut server).await;
+        screen.until("> ").await;
+        screen.type_line(&target).await;
+        let prompt = format!("root@{target}\x1b[96m> ");
+        screen.until(&prompt).await;
+
+        screen.type_line("df | grep home").await;
+        screen.until("disk\r\n").await;
+        screen.until(&prompt).await;
+        // `false` may not read from a pipe: refused here, 126 in the prompt.
+        screen.type_line("df | false").await;
+        screen.until("false: not allowed in a pipeline").await;
+        screen.until("\x1b[91m[126]\x1b[96m> ").await;
+        // Nothing after the pipe.
+        screen.type_line("df |").await;
+        screen.until("Refused: empty command after |").await;
+        screen.until("\x1b[91m[2]\x1b[96m> ").await;
+        // A shell after the pipe is still no command.
+        screen.type_line("df | sh").await;
+        screen.until("sh: command not found").await;
+        screen.until("\x1b[91m[127]\x1b[96m> ").await;
+        // After && a command needs no pipe flag; the status is the last
+        // command's.
+        screen.type_line("df && false").await;
+        screen.until("\x1b[91m[3]\x1b[96m> ").await;
+        // Nothing after the &&.
+        screen.type_line("df &&").await;
+        screen.until("Refused: empty command after &&").await;
+        screen.until("\x1b[91m[2]\x1b[96m> ").await;
+
+        screen.type_line("exit").await;
+        screen.until("\x1b[96m> ").await;
+        screen.type_line("exit").await;
+
+        let execs: Vec<String> = fake
+            .seen()
+            .into_iter()
+            .filter_map(|e| match e {
+                Ev::Exec(cmd) => Some(cmd),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            execs,
+            [
+                "pwd -P",
+                "cd -- '/home/u' || exit 125; /usr/bin/df -h | /usr/bin/grep home",
+                "cd -- '/home/u' || exit 125; /usr/bin/df -h && /bin/false",
+            ]
+        );
     }
 
     /// `rjobs` and `rkill` from a second ssh session of the same user: the

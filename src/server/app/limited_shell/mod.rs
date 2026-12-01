@@ -582,18 +582,17 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 }
             },
             Line::Cd(cd) => self.cd(visit, commands, line, cd).await?,
-            Line::Run {
-                alias: _,
-                set,
-                approved,
-            } => {
+            Line::Run(run) => {
+                // One command or a chain: one exec, the commands joined by
+                // the operators as typed.
+                let command_line = run.command_line();
                 // The `|| exit 125` makes a working directory that no
                 // longer exists tell its own story, instead of failing the
                 // command with a bare 1.
                 let command = format!(
                     "cd -- {} || exit {PWD_GONE}; {}",
                     sh_quote(&visit.pwd),
-                    approved.command_line
+                    command_line
                 );
                 let channel = match self.open(visit).await {
                     Ok(ch) => ch,
@@ -614,8 +613,9 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 };
                 let job = Job {
                     command: &command,
-                    pty: approved.pty.then_some(&self.terminal),
-                    stdin: approved.stdin,
+                    // The first command's: it is what reads the terminal.
+                    pty: run.pty().then_some(&self.terminal),
+                    stdin: run.stdin(),
                     timeout: self.backend.command_timeout(),
                 };
                 debug!(
@@ -695,8 +695,8 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                     .record(Audit::CommandRan {
                         target: visit.label.clone(),
                         line: line.to_owned(),
-                        command: approved.command_line,
-                        set,
+                        command: command_line,
+                        set: run.set(),
                         status: match outcome {
                             Outcome::Exited(n) => Some(n),
                             _ => None,
