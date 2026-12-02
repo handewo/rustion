@@ -345,8 +345,10 @@ pub const RU: Strings = Strings {
     r_not_in_pipeline: "нельзя использовать в конвейере",
     r_pty_not_first: "нужен терминал, поэтому команда должна идти первой",
     a_command_shell: "Открыта ограниченная оболочка на {target}",
-    a_command_ran: "Выполнено {line} на {target} как {command} (набор '{set}'), код завершения {status}",
-    a_command_ended: "Выполнено {line} на {target} как {command} (набор '{set}'), завершено без кода",
-    a_command_timed_out: "Выполнено {line} на {target} как {command} (набор '{set}'), остановлено по лимиту времени",
+    a_command_ran: "Выполнено {line}{job} на {target} как {command} (набор '{set}'), код завершения {status}",
+    a_command_ended: "Выполнено {line}{job} на {target} как {command} (набор '{set}'), завершено без кода",
+    a_command_timed_out: "Выполнено {line}{job} на {target} как {command} (набор '{set}'), остановлено по лимиту времени",
     a_command_denied: "Отклонено {line} на {target}: {reason}",
+    a_command_killed: "Выполнено {line}{job} на {target} как {command} (набор '{set}'), остановлено командой rkill",
+    a_job: " (задание {number})",
 };

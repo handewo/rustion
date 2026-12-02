@@ -633,6 +633,7 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                     ),
                     line,
                 );
+                let job_number = registered.number();
                 let (outcome, at_line_start) = run::run(
                     channel,
                     job,
@@ -683,7 +684,7 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                         let limit = humantime::format_duration(self.backend.command_timeout());
                         self.say(&fill!(tr.ls_timed_out, limit = limit)).await?
                     }
-                    Outcome::Closed => self.say(tr.ls_stopped).await?,
+                    Outcome::Closed | Outcome::Killed => self.say(tr.ls_stopped).await?,
                     Outcome::Refused => self.say(tr.ls_not_started).await?,
                 }
                 if let Some(r) = self.recording.lock().await.as_mut()
@@ -702,6 +703,8 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                             _ => None,
                         },
                         timed_out: outcome == Outcome::TimedOut,
+                        killed: outcome == Outcome::Killed,
+                        job: Some(job_number),
                     })
                     .await;
             }

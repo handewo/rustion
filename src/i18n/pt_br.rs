@@ -345,8 +345,10 @@ pub const PT_BR: Strings = Strings {
     r_not_in_pipeline: "não permitido em um pipeline",
     r_pty_not_first: "precisa de um terminal e deve vir primeiro",
     a_command_shell: "Shell restrito aberto em {target}",
-    a_command_ran: "Executado {line} em {target} como {command} (conjunto '{set}'), código de saída {status}",
-    a_command_ended: "Executado {line} em {target} como {command} (conjunto '{set}'), terminou sem código de saída",
-    a_command_timed_out: "Executado {line} em {target} como {command} (conjunto '{set}'), interrompido no limite de tempo",
+    a_command_ran: "Executado {line}{job} em {target} como {command} (conjunto '{set}'), código de saída {status}",
+    a_command_ended: "Executado {line}{job} em {target} como {command} (conjunto '{set}'), terminou sem código de saída",
+    a_command_timed_out: "Executado {line}{job} em {target} como {command} (conjunto '{set}'), interrompido no limite de tempo",
     a_command_denied: "Recusado {line} em {target}: {reason}",
+    a_command_killed: "Executado {line}{job} em {target} como {command} (conjunto '{set}'), interrompido por rkill",
+    a_job: " (trabalho {number})",
 };

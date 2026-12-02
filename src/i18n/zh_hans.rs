@@ -345,8 +345,10 @@ pub const ZH_HANS: Strings = Strings {
     r_not_in_pipeline: "不允许在管道中使用",
     r_pty_not_first: "需要终端，必须放在第一条",
     a_command_shell: "在 {target} 上打开了受限 shell",
-    a_command_ran: "在 {target} 上运行 {line}，即 {command}（命令集 '{set}'），退出状态 {status}",
-    a_command_ended: "在 {target} 上运行 {line}，即 {command}（命令集 '{set}'），结束时没有退出状态",
-    a_command_timed_out: "在 {target} 上运行 {line}，即 {command}（命令集 '{set}'），到达时间上限被停止",
+    a_command_ran: "在 {target} 上运行 {line}{job}，即 {command}（命令集 '{set}'），退出状态 {status}",
+    a_command_ended: "在 {target} 上运行 {line}{job}，即 {command}（命令集 '{set}'），结束时没有退出状态",
+    a_command_timed_out: "在 {target} 上运行 {line}{job}，即 {command}（命令集 '{set}'），到达时间上限被停止",
     a_command_denied: "在 {target} 上拒绝了 {line}: {reason}",
+    a_command_killed: "在 {target} 上运行 {line}{job}，即 {command}（命令集 '{set}'），被 rkill 停止",
+    a_job: "（任务 {number}）",
 };

@@ -345,8 +345,10 @@ pub const EN: Strings = Strings {
     r_not_in_pipeline: "not allowed in a pipeline",
     r_pty_not_first: "needs a terminal and must come first",
     a_command_shell: "Limited shell opened on {target}",
-    a_command_ran: "Ran {line} on {target} as {command} (set '{set}'), exit status {status}",
-    a_command_ended: "Ran {line} on {target} as {command} (set '{set}'), ended with no exit status",
-    a_command_timed_out: "Ran {line} on {target} as {command} (set '{set}'), stopped at the time limit",
+    a_command_ran: "Ran {line}{job} on {target} as {command} (set '{set}'), exit status {status}",
+    a_command_ended: "Ran {line}{job} on {target} as {command} (set '{set}'), ended with no exit status",
+    a_command_timed_out: "Ran {line}{job} on {target} as {command} (set '{set}'), stopped at the time limit",
     a_command_denied: "Refused {line} on {target}: {reason}",
+    a_command_killed: "Ran {line}{job} on {target} as {command} (set '{set}'), stopped by rkill",
+    a_job: " (job {number})",
 };

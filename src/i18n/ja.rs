@@ -345,8 +345,10 @@ pub const JA: Strings = Strings {
     r_not_in_pipeline: "パイプラインでは使用できません",
     r_pty_not_first: "端末が必要なため、最初に置く必要があります",
     a_command_shell: "{target} で制限シェルを開きました",
-    a_command_ran: "{target} で {line} を {command} として実行（セット '{set}'）、終了ステータス {status}",
-    a_command_ended: "{target} で {line} を {command} として実行（セット '{set}'）、終了ステータスなしで終了",
-    a_command_timed_out: "{target} で {line} を {command} として実行（セット '{set}'）、時間制限で停止",
+    a_command_ran: "{target} で {line}{job} を {command} として実行（セット '{set}'）、終了ステータス {status}",
+    a_command_ended: "{target} で {line}{job} を {command} として実行（セット '{set}'）、終了ステータスなしで終了",
+    a_command_timed_out: "{target} で {line}{job} を {command} として実行（セット '{set}'）、時間制限で停止",
     a_command_denied: "{target} で {line} を拒否: {reason}",
+    a_command_killed: "{target} で {line}{job} を {command} として実行（セット '{set}'）、rkill で停止",
+    a_job: "（ジョブ {number}）",
 };

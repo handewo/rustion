@@ -345,8 +345,10 @@ pub const ES: Strings = Strings {
     r_not_in_pipeline: "no permitido en una tubería",
     r_pty_not_first: "necesita una terminal y debe ir primero",
     a_command_shell: "Shell restringido abierto en {target}",
-    a_command_ran: "Ejecutado {line} en {target} como {command} (conjunto '{set}'), código de salida {status}",
-    a_command_ended: "Ejecutado {line} en {target} como {command} (conjunto '{set}'), terminó sin código de salida",
-    a_command_timed_out: "Ejecutado {line} en {target} como {command} (conjunto '{set}'), detenido por el límite de tiempo",
+    a_command_ran: "Ejecutado {line}{job} en {target} como {command} (conjunto '{set}'), código de salida {status}",
+    a_command_ended: "Ejecutado {line}{job} en {target} como {command} (conjunto '{set}'), terminó sin código de salida",
+    a_command_timed_out: "Ejecutado {line}{job} en {target} como {command} (conjunto '{set}'), detenido por el límite de tiempo",
     a_command_denied: "Rechazado {line} en {target}: {reason}",
+    a_command_killed: "Ejecutado {line}{job} en {target} como {command} (conjunto '{set}'), detenido por rkill",
+    a_job: " (trabajo {number})",
 };

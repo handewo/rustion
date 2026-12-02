@@ -345,8 +345,10 @@ pub const ZH_HANT: Strings = Strings {
     r_not_in_pipeline: "不允許在管線中使用",
     r_pty_not_first: "需要終端機，必須放在第一條",
     a_command_shell: "在 {target} 上開啟了受限 shell",
-    a_command_ran: "在 {target} 上執行 {line}，即 {command}（命令集 '{set}'），結束狀態 {status}",
-    a_command_ended: "在 {target} 上執行 {line}，即 {command}（命令集 '{set}'），結束時沒有結束狀態",
-    a_command_timed_out: "在 {target} 上執行 {line}，即 {command}（命令集 '{set}'），到達時間上限被停止",
+    a_command_ran: "在 {target} 上執行 {line}{job}，即 {command}（命令集 '{set}'），結束狀態 {status}",
+    a_command_ended: "在 {target} 上執行 {line}{job}，即 {command}（命令集 '{set}'），結束時沒有結束狀態",
+    a_command_timed_out: "在 {target} 上執行 {line}{job}，即 {command}（命令集 '{set}'），到達時間上限被停止",
     a_command_denied: "在 {target} 上拒絕了 {line}: {reason}",
+    a_command_killed: "在 {target} 上執行 {line}{job}，即 {command}（命令集 '{set}'），被 rkill 停止",
+    a_job: "（工作 {number}）",
 };

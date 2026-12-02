@@ -81,6 +81,13 @@ pub(crate) struct JobGuard {
     jobs: RunningJobs,
 }
 
+impl JobGuard {
+    /// The job's number, as `rjobs` lists it and the run's audit row keeps it.
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+}
+
 impl Drop for JobGuard {
     fn drop(&mut self) {
         self.jobs
@@ -205,6 +212,18 @@ mod tests {
         let (four, _) = jobs.register(user, "t", "four");
         assert_eq!(rows(&jobs), ["4 four"]);
         drop(four);
+    }
+
+    /// The number a run's audit row keeps is the one `rjobs` lists for it.
+    #[test]
+    fn a_guard_knows_its_number() {
+        let jobs = RunningJobs::default();
+        let user = Uuid::nil();
+        let (one, _) = jobs.register(user, "t", "one");
+        let (two, _) = jobs.register(user, "t", "two");
+        assert_eq!((one.number(), two.number()), (1, 2));
+        assert_eq!(jobs.list(user)[1].number, two.number());
+        drop((one, two));
     }
 
     #[tokio::test]

@@ -104,8 +104,9 @@ pub(crate) enum Outcome {
     Signalled(String),
     /// Stopped by the bastion: `command_timeout` ran out.
     TimedOut,
-    /// The channel closed with no exit status: `rkill` stopped it from
-    /// another session, or the target went away.
+    /// Stopped by `rkill`, from this session or another.
+    Killed,
+    /// The channel closed with no exit status: the target went away.
     Closed,
     /// The target refused to run it.
     Refused,
@@ -174,6 +175,7 @@ async fn pump(
     let mut line = LineInput::default();
     let mut outcome = None;
     let mut timed_out = false;
+    let mut killed = false;
     let mut closing_since: Option<Instant> = None;
     let deadline = (!job.timeout.is_zero()).then(|| Instant::now() + job.timeout);
     let far = Instant::now() + Duration::from_secs(365 * 24 * 3600);
@@ -249,6 +251,7 @@ async fn pump(
             Some(()) = kill.recv() => {
                 write.signal(Sig::KILL).await?;
                 write.close().await?;
+                killed = true;
                 closing_since.get_or_insert_with(Instant::now);
             }
             _ = tokio::time::sleep_until(wake) => {
@@ -261,6 +264,9 @@ async fn pump(
                 closing_since = Some(Instant::now());
             }
         }
+    }
+    if killed {
+        return Ok((Outcome::Killed, at_line_start));
     }
     if timed_out {
         return Ok((Outcome::TimedOut, at_line_start));

@@ -477,7 +477,7 @@ async fn a_kill_closes_a_command_that_ignores_signals() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!run.task.is_finished(), "no close may come on its own");
     run.kill.send(()).await.unwrap();
-    assert_eq!(run.finish().await.0, Outcome::Closed);
+    assert_eq!(run.finish().await.0, Outcome::Killed);
     let seen = target.seen();
     assert!(seen.contains(&Ev::Signal("INT".into())), "{seen:?}");
     assert!(seen.contains(&Ev::Signal("KILL".into())), "{seen:?}");
@@ -492,7 +492,7 @@ async fn a_kill_closes_a_pty_command() {
     run.type_in(b"\x03").await;
     assert!(!target.seen().iter().any(|e| matches!(e, Ev::Signal(_))));
     run.kill.send(()).await.unwrap();
-    assert_eq!(run.finish().await.0, Outcome::Closed);
+    assert_eq!(run.finish().await.0, Outcome::Killed);
     assert!(target.seen().contains(&Ev::Signal("KILL".into())));
 }
 
@@ -505,7 +505,7 @@ async fn a_second_kill_of_the_same_job_is_not_an_error() {
     let run = Running::start(&client, "cd -- '/' && /bin/hang", false, false, NO_LIMIT).await;
     run.kill.send(()).await.unwrap();
     run.kill.send(()).await.unwrap();
-    assert_eq!(run.finish().await.0, Outcome::Closed);
+    assert_eq!(run.finish().await.0, Outcome::Killed);
     assert_eq!(target.seen().iter().filter(|e| matches!(e, Ev::Signal(_))).count(), 1);
 }
 
@@ -1024,8 +1024,52 @@ mod through_the_bastion {
         a.until("Stopped").await; // session 1 is freed
         a.until(&prompt).await;
 
+        // The stopped run's own row says so and names its job: the only
+        // record of the stop, written by the session that ran the command.
+        let ran = async {
+            loop {
+                let rows: Vec<String> = server
+                    .db_repository()
+                    .list_logs()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|l| l.user_id == luka && l.log_type == EventKind::Command)
+                    .map(|l| l.detail)
+                    .filter(|d| d.contains("\"command_ran\"") && d.contains("\"line\":\"hang\""))
+                    .collect();
+                if !rows.is_empty() {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let rows = tokio::time::timeout(Duration::from_secs(5), ran)
+            .await
+            .expect("the run is audited");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        for want in [
+            format!("root@{target}("),
+            "\"killed\":true".into(),
+            "\"job\":1".into(),
+        ] {
+            assert!(rows[0].contains(&want), "{want:?} not in {}", rows[0]);
+        }
+
         b.type_line("rkill 1").await; // the job is gone
         b.until("No such job").await;
+        // Nothing stopped, nothing recorded: still the one row.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let count = server
+            .db_repository()
+            .list_logs()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|l| l.user_id == luka && l.log_type == EventKind::Command)
+            .filter(|l| l.detail.contains("\"command_ran\"") && l.detail.contains("\"line\":\"hang\""))
+            .count();
+        assert_eq!(count, 1);
     }
 
     /// The lines accepted at the limited shell's prompts land in

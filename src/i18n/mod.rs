@@ -681,12 +681,16 @@ strings! {
     a_sftp_symlink,
     /// `{target}`
     a_command_shell,
-    /// `{target}`, `{line}`, `{command}`, `{set}`, `{status}`
+    /// `{target}`, `{line}`, `{command}`, `{set}`, `{status}`, `{job}`
     a_command_ran,
-    /// `{target}`, `{line}`, `{command}`, `{set}`
+    /// `{target}`, `{line}`, `{command}`, `{set}`, `{job}`
     a_command_ended,
-    /// `{target}`, `{line}`, `{command}`, `{set}`
+    /// `{target}`, `{line}`, `{command}`, `{set}`, `{job}`
     a_command_timed_out,
+    /// `{target}`, `{line}`, `{command}`, `{set}`, `{job}`
+    a_command_killed,
+    /// `{number}`: after a run's line, ` (job 3)`; a row from before has none.
+    a_job,
     /// `{target}`, `{line}`, `{reason}`: an `r_*`.
     a_command_denied,
 }

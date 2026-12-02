@@ -345,8 +345,10 @@ pub const FR: Strings = Strings {
     r_not_in_pipeline: "non autorisé dans un pipeline",
     r_pty_not_first: "a besoin d'un terminal et doit venir en premier",
     a_command_shell: "Shell restreint ouvert sur {target}",
-    a_command_ran: "{line} exécuté sur {target} comme {command} (jeu '{set}'), code de sortie {status}",
-    a_command_ended: "{line} exécuté sur {target} comme {command} (jeu '{set}'), terminé sans code de sortie",
-    a_command_timed_out: "{line} exécuté sur {target} comme {command} (jeu '{set}'), arrêté à la limite de temps",
+    a_command_ran: "{line}{job} exécuté sur {target} comme {command} (jeu '{set}'), code de sortie {status}",
+    a_command_ended: "{line}{job} exécuté sur {target} comme {command} (jeu '{set}'), terminé sans code de sortie",
+    a_command_timed_out: "{line}{job} exécuté sur {target} comme {command} (jeu '{set}'), arrêté à la limite de temps",
     a_command_denied: "{line} refusé sur {target} : {reason}",
+    a_command_killed: "{line}{job} exécuté sur {target} comme {command} (jeu '{set}'), arrêté par rkill",
+    a_job: " (tâche {number})",
 };
