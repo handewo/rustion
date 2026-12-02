@@ -692,18 +692,18 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 {
                     r.session.handle_marker(format!("exit {n}")).await;
                 }
+                let ending = outcome.ending();
                 self.log
                     .record(Audit::CommandRan {
                         target: visit.label.clone(),
                         line: line.to_owned(),
                         command: command_line,
                         set: run.set(),
-                        status: match outcome {
-                            Outcome::Exited(n) => Some(n),
-                            _ => None,
-                        },
-                        timed_out: outcome == Outcome::TimedOut,
-                        killed: outcome == Outcome::Killed,
+                        status: ending.status,
+                        timed_out: ending.timed_out,
+                        killed: ending.killed,
+                        signal: ending.signal,
+                        refused: ending.refused,
                         job: Some(job_number),
                     })
                     .await;

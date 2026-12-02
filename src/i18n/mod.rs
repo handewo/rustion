@@ -689,6 +689,10 @@ strings! {
     a_command_timed_out,
     /// `{target}`, `{line}`, `{command}`, `{set}`, `{job}`
     a_command_killed,
+    /// `{target}`, `{line}`, `{command}`, `{set}`, `{job}`, `{signal}`
+    a_command_signalled,
+    /// `{target}`, `{line}`, `{command}`, `{set}`, `{job}`
+    a_command_refused,
     /// `{number}`: after a run's line, ` (job 3)`; a row from before has none.
     a_job,
     /// `{target}`, `{line}`, `{reason}`: an `r_*`.

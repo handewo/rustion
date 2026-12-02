@@ -350,5 +350,7 @@ pub const JA: Strings = Strings {
     a_command_timed_out: "{target} で {line}{job} を {command} として実行（セット '{set}'）、時間制限で停止",
     a_command_denied: "{target} で {line} を拒否: {reason}",
     a_command_killed: "{target} で {line}{job} を {command} として実行（セット '{set}'）、rkill で停止",
+    a_command_signalled: "{target} で {line}{job} を {command} として実行（セット '{set}'）、シグナル {signal} で終了",
+    a_command_refused: "{target} で {line}{job} を {command} として実行（セット '{set}'）、ターゲットが実行を拒否",
     a_job: "（ジョブ {number}）",
 };

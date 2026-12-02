@@ -350,5 +350,7 @@ pub const EN: Strings = Strings {
     a_command_timed_out: "Ran {line}{job} on {target} as {command} (set '{set}'), stopped at the time limit",
     a_command_denied: "Refused {line} on {target}: {reason}",
     a_command_killed: "Ran {line}{job} on {target} as {command} (set '{set}'), stopped by rkill",
+    a_command_signalled: "Ran {line}{job} on {target} as {command} (set '{set}'), killed by signal {signal}",
+    a_command_refused: "Ran {line}{job} on {target} as {command} (set '{set}'), the target refused to run it",
     a_job: " (job {number})",
 };

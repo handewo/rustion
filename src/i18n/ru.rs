@@ -350,5 +350,7 @@ pub const RU: Strings = Strings {
     a_command_timed_out: "Выполнено {line}{job} на {target} как {command} (набор '{set}'), остановлено по лимиту времени",
     a_command_denied: "Отклонено {line} на {target}: {reason}",
     a_command_killed: "Выполнено {line}{job} на {target} как {command} (набор '{set}'), остановлено командой rkill",
+    a_command_signalled: "Выполнено {line}{job} на {target} как {command} (набор '{set}'), завершено сигналом {signal}",
+    a_command_refused: "Выполнено {line}{job} на {target} как {command} (набор '{set}'), цель отказалась её выполнить",
     a_job: " (задание {number})",
 };

@@ -112,6 +112,33 @@ pub(crate) enum Outcome {
     Refused,
 }
 
+/// How a run ended, as its audit row keeps it: each ending sets its own
+/// field, and `Closed` sets none — the channel closed with no exit status,
+/// and nothing else is known.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Ending {
+    pub(crate) status: Option<u32>,
+    pub(crate) signal: Option<String>,
+    pub(crate) timed_out: bool,
+    pub(crate) killed: bool,
+    pub(crate) refused: bool,
+}
+
+impl Outcome {
+    pub(crate) fn ending(&self) -> Ending {
+        let mut ending = Ending::default();
+        match self {
+            Outcome::Exited(status) => ending.status = Some(*status),
+            Outcome::Signalled(signal) => ending.signal = Some(signal.clone()),
+            Outcome::TimedOut => ending.timed_out = true,
+            Outcome::Killed => ending.killed = true,
+            Outcome::Closed => {}
+            Outcome::Refused => ending.refused = true,
+        }
+        ending
+    }
+}
+
 /// What one command needs.
 pub(crate) struct Job<'a> {
     /// The whole exec string: the working directory and the approved line.
@@ -546,5 +573,49 @@ mod tests {
     fn without_stdin_only_ctrl_c_counts() {
         let mut l = LineInput::default();
         assert_eq!(l.feed(b"rm -rf /\r\x03", false), [Key::Interrupt]);
+    }
+
+    /// Every ending is spelled out once: the row never reaches one by
+    /// elimination.
+    #[test]
+    fn every_ending_is_spelled_out() {
+        let none = Ending::default();
+        assert_eq!(
+            Outcome::Exited(2).ending(),
+            Ending {
+                status: Some(2),
+                ..none.clone()
+            }
+        );
+        assert_eq!(
+            Outcome::Signalled("INT".into()).ending(),
+            Ending {
+                signal: Some("INT".into()),
+                ..none.clone()
+            }
+        );
+        assert_eq!(
+            Outcome::TimedOut.ending(),
+            Ending {
+                timed_out: true,
+                ..none.clone()
+            }
+        );
+        assert_eq!(
+            Outcome::Killed.ending(),
+            Ending {
+                killed: true,
+                ..none.clone()
+            }
+        );
+        // The channel closed with no exit status, and nothing else is known.
+        assert_eq!(Outcome::Closed.ending(), none.clone());
+        assert_eq!(
+            Outcome::Refused.ending(),
+            Ending {
+                refused: true,
+                ..none
+            }
+        );
     }
 }

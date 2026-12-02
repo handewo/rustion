@@ -139,6 +139,13 @@ impl ru_server::Handler for Target {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         self.push(Ev::Exec(cmd.clone()));
+        // The target refuses the exec itself: a failure in place of the
+        // success, then a close. It comes first because `channel_success`
+        // clears the reply the failure would need.
+        if cmd.ends_with("/bin/nope") {
+            session.channel_failure(channel)?;
+            return session.close(channel);
+        }
         session.channel_success(channel)?;
         // A run is `cd -- '<pwd>' || exit 125; <program>`, a `cd` query
         // `cd -- '<pwd>' && cd -- '<named>' && pwd -P`. The program is what
@@ -219,6 +226,15 @@ impl ru_server::Handler for Target {
                 self.dirs().remove("/var/log/gone");
                 finish(session, channel, 0)
             }
+            // A signal, then a status anyway, as no real sshd does: the
+            // first word is the one that counts.
+            "/bin/sig" => {
+                session.exit_signal_request(channel, Sig::INT, false, "", "")?;
+                session.exit_status_request(channel, 1)?;
+                session.close(channel)
+            }
+            // Closed with no word at all: the target went away.
+            "/bin/gone" => session.close(channel),
             // `/bin/cat`, `/bin/wait` and `/bin/hang` answer input, signals,
             // or nothing at all.
             _ => Ok(()),
@@ -509,6 +525,39 @@ async fn a_second_kill_of_the_same_job_is_not_an_error() {
     assert_eq!(target.seen().iter().filter(|e| matches!(e, Ev::Signal(_))).count(), 1);
 }
 
+/// The target reports the command dead of a signal, then sends a status
+/// anyway: the first word wins, as for two statuses, and the name is kept.
+#[tokio::test]
+async fn a_signal_from_the_target_ends_the_run_naming_it() {
+    let (client, _) = connect().await;
+    let run = Running::start(&client, "cd -- '/' && /bin/sig", false, false, NO_LIMIT).await;
+    assert_eq!(run.finish().await.0, Outcome::Signalled("INT".into()));
+}
+
+#[tokio::test]
+async fn a_refused_exec_ends_the_run_as_refused() {
+    let (client, _) = connect().await;
+    let run = Running::start(&client, "cd -- '/' && /bin/nope", false, false, NO_LIMIT).await;
+    assert_eq!(run.finish().await.0, Outcome::Refused);
+}
+
+#[tokio::test]
+async fn a_channel_closed_with_no_status_ends_the_run_as_closed() {
+    let (client, _) = connect().await;
+    let run = Running::start(&client, "cd -- '/' && /bin/gone", false, false, NO_LIMIT).await;
+    assert_eq!(run.finish().await.0, Outcome::Closed);
+}
+
+/// The other way to `Closed`: the user's side goes before the output
+/// arrives, and the run ends with no status of its own.
+#[tokio::test]
+async fn a_user_who_leaves_mid_command_ends_the_run_as_closed() {
+    let (client, _) = connect().await;
+    let mut run = Running::start(&client, "cd -- '/' && /bin/echo hi", false, false, NO_LIMIT).await;
+    run.out.close();
+    assert_eq!(run.finish().await.0, Outcome::Closed);
+}
+
 #[tokio::test]
 async fn input_goes_to_the_prompt_while_no_command_runs() {
     let (shell, _) = ShellInput::new((80, 24, 0, 0));
@@ -551,7 +600,7 @@ mod through_the_bastion {
     use std::sync::Arc;
     use std::time::Duration;
 
-    const CONFIG: &str = r#"{"commands":[{"alias":"code125","exec":"/usr/bin/code125","description":"Exits 125"},{"alias":"df","exec":"/usr/bin/df -h","description":"Disk usage","pipeout":true},{"alias":"false","exec":"/bin/false","description":"Fails"},{"alias":"grep","exec":"/usr/bin/grep {{args}}","argsList":["{{name:PATTERN}}"],"pipein":true,"description":"Filters lines"},{"alias":"hang","exec":"/bin/hang","description":"Hangs"},{"alias":"rmdir","exec":"/bin/rmdir /var/log/gone","description":"Deletes /var/log/gone"}],"cd":["/var/log(/.*)?"]}"#;
+    const CONFIG: &str = r#"{"commands":[{"alias":"code125","exec":"/usr/bin/code125","description":"Exits 125"},{"alias":"df","exec":"/usr/bin/df -h","description":"Disk usage","pipeout":true},{"alias":"false","exec":"/bin/false","description":"Fails"},{"alias":"grep","exec":"/usr/bin/grep {{args}}","argsList":["{{name:PATTERN}}"],"pipein":true,"description":"Filters lines"},{"alias":"hang","exec":"/bin/hang","description":"Hangs"},{"alias":"rmdir","exec":"/bin/rmdir /var/log/gone","description":"Deletes /var/log/gone"},{"alias":"gone","exec":"/bin/gone","description":"Closes with no word"},{"alias":"nope","exec":"/bin/nope","description":"Is refused"},{"alias":"sig","exec":"/bin/sig","description":"Dies of a signal"}],"cd":["/var/log(/.*)?"]}"#;
 
     async fn policy(server: &BastionServer, admin: Uuid, v0: Uuid, v1: Uuid, v2: Uuid) {
         server
@@ -672,6 +721,35 @@ mod through_the_bastion {
                 .expect("insert login object");
         }
         policy(server, f.admin_id, user, ids.obj_login, ids.act_login).await;
+    }
+
+    /// The `command_ran` row of `user`'s run of `line`, once it is written:
+    /// the row lands behind the prompt.
+    async fn ran_row(server: &mut BastionServer, user: Uuid, line: &str) -> String {
+        let want = format!("\"line\":\"{line}\"");
+        let wait = async {
+            loop {
+                let rows: Vec<String> = server
+                    .db_repository()
+                    .list_logs()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|l| l.user_id == user && l.log_type == EventKind::Command)
+                    .map(|l| l.detail)
+                    .filter(|d| d.contains("\"command_ran\"") && d.contains(&want))
+                    .collect();
+                if !rows.is_empty() {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let rows = tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap_or_else(|_| panic!("no run row for {line:?}"));
+        assert_eq!(rows.len(), 1, "{line:?}: {rows:?}");
+        rows.into_iter().next().unwrap()
     }
 
     /// What the client has been shown, answering the cursor-position queries
@@ -1070,6 +1148,54 @@ mod through_the_bastion {
             .filter(|l| l.detail.contains("\"command_ran\"") && l.detail.contains("\"line\":\"hang\""))
             .count();
         assert_eq!(count, 1);
+    }
+
+    /// A signal, a refusal and a silent close each leave a row that says
+    /// which it was, where before all three read as a run that merely ended.
+    /// A refused run is a job too: its row names the number.
+    #[tokio::test]
+    async fn a_run_row_says_how_the_run_ended() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, _fake) = target_with_commands(&server, f, luka).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let prompt = format!("root@{target}\x1b[96m> ");
+        a.until(&prompt).await;
+
+        a.type_line("sig").await;
+        a.until("killed by signal INT").await;
+        let row = ran_row(&mut server, luka, "sig").await;
+        for want in ["\"status\":null", "\"signal\":\"INT\"", "\"refused\":false", "\"job\":1"] {
+            assert!(row.contains(want), "{want:?} not in {row}");
+        }
+
+        a.until(&prompt).await;
+        a.type_line("nope").await;
+        a.until("The target refused to run the command").await;
+        let row = ran_row(&mut server, luka, "nope").await;
+        for want in ["\"status\":null", "\"refused\":true", "\"job\":2"] {
+            assert!(row.contains(want), "{want:?} not in {row}");
+        }
+        assert!(!row.contains("\"signal\""), "{row}");
+
+        a.until(&prompt).await;
+        a.type_line("gone").await;
+        a.until("Stopped").await;
+        let row = ran_row(&mut server, luka, "gone").await;
+        for want in ["\"status\":null", "\"refused\":false", "\"job\":3"] {
+            assert!(row.contains(want), "{want:?} not in {row}");
+        }
+        assert!(!row.contains("\"signal\""), "{row}");
     }
 
     /// The lines accepted at the limited shell's prompts land in

@@ -350,5 +350,7 @@ pub const FR: Strings = Strings {
     a_command_timed_out: "{line}{job} exécuté sur {target} comme {command} (jeu '{set}'), arrêté à la limite de temps",
     a_command_denied: "{line} refusé sur {target} : {reason}",
     a_command_killed: "{line}{job} exécuté sur {target} comme {command} (jeu '{set}'), arrêté par rkill",
+    a_command_signalled: "{line}{job} exécuté sur {target} comme {command} (jeu '{set}'), tué par le signal {signal}",
+    a_command_refused: "{line}{job} exécuté sur {target} comme {command} (jeu '{set}'), la cible a refusé de l'exécuter",
     a_job: " (tâche {number})",
 };

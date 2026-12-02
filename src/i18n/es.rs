@@ -350,5 +350,7 @@ pub const ES: Strings = Strings {
     a_command_timed_out: "Ejecutado {line}{job} en {target} como {command} (conjunto '{set}'), detenido por el límite de tiempo",
     a_command_denied: "Rechazado {line} en {target}: {reason}",
     a_command_killed: "Ejecutado {line}{job} en {target} como {command} (conjunto '{set}'), detenido por rkill",
+    a_command_signalled: "Ejecutado {line}{job} en {target} como {command} (conjunto '{set}'), terminado por la señal {signal}",
+    a_command_refused: "Ejecutado {line}{job} en {target} como {command} (conjunto '{set}'), el destino se negó a ejecutarlo",
     a_job: " (trabajo {number})",
 };

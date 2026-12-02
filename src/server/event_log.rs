@@ -251,6 +251,15 @@ pub(crate) enum Audit {
         /// record of the stop.
         #[serde(default)]
         killed: bool,
+        /// The signal the target reported, as `INT`; `None` unless the run
+        /// was killed by one. Rows from before store no `signal` and render
+        /// without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<String>,
+        /// The target refused to run it: no exit status came because nothing
+        /// ran.
+        #[serde(default)]
+        refused: bool,
         /// The job as `rjobs` numbered it. `None` on rows from before it was
         /// kept, which then store no `job` and render without one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -523,12 +532,14 @@ impl Audit {
                 status,
                 timed_out,
                 killed,
+                signal,
+                refused,
                 job,
             } => {
                 let (target, line, command, set) =
                     (plain(target), quoted(line), quoted(command), plain(set));
                 let job = job.map_or(String::new(), |n| fill!(tr.a_job, number = n));
-                match (killed, timed_out, status) {
+                match (killed, timed_out, refused, status, signal) {
                     (true, ..) => fill!(
                         tr.a_command_killed,
                         target = target,
@@ -537,7 +548,7 @@ impl Audit {
                         set = set,
                         job = job
                     ),
-                    (_, true, _) => fill!(
+                    (_, true, ..) => fill!(
                         tr.a_command_timed_out,
                         target = target,
                         line = line,
@@ -545,7 +556,15 @@ impl Audit {
                         set = set,
                         job = job
                     ),
-                    (_, false, Some(status)) => fill!(
+                    (_, false, true, ..) => fill!(
+                        tr.a_command_refused,
+                        target = target,
+                        line = line,
+                        command = command,
+                        set = set,
+                        job = job
+                    ),
+                    (_, false, false, Some(status), _) => fill!(
                         tr.a_command_ran,
                         target = target,
                         line = line,
@@ -554,7 +573,16 @@ impl Audit {
                         status = status,
                         job = job
                     ),
-                    (_, false, None) => fill!(
+                    (_, false, false, None, Some(signal)) => fill!(
+                        tr.a_command_signalled,
+                        target = target,
+                        line = line,
+                        command = command,
+                        set = set,
+                        signal = plain(signal),
+                        job = job
+                    ),
+                    (_, false, false, None, None) => fill!(
                         tr.a_command_ended,
                         target = target,
                         line = line,
@@ -1035,7 +1063,14 @@ mod tests {
         );
     }
 
-    fn ran(status: Option<u32>, timed_out: bool, killed: bool) -> Audit {
+    /// A run's row, with every way it can end.
+    fn row(
+        status: Option<u32>,
+        timed_out: bool,
+        killed: bool,
+        refused: bool,
+        signal: Option<&str>,
+    ) -> Audit {
         Audit::CommandRan {
             target: "root@web1(b1)".into(),
             line: "df -h".into(),
@@ -1044,15 +1079,35 @@ mod tests {
             status,
             timed_out,
             killed,
+            signal: signal.map(str::to_owned),
+            refused,
             job: Some(3),
         }
+    }
+
+    fn ran(status: Option<u32>, timed_out: bool, killed: bool) -> Audit {
+        row(status, timed_out, killed, false, None)
     }
 
     #[test]
     fn command_rows_are_stored_and_read_back() {
         assert_eq!(
             ran(Some(0), false, false).encode(),
-            r#"{"event":"command_ran","target":"root@web1(b1)","line":"df -h","command":"/usr/bin/df -h","set":"ops","status":0,"timed_out":false,"killed":false,"job":3}"#
+            r#"{"event":"command_ran","target":"root@web1(b1)","line":"df -h","command":"/usr/bin/df -h","set":"ops","status":0,"timed_out":false,"killed":false,"refused":false,"job":3}"#
+        );
+        // A signal is kept by name, between `killed` and `refused`; a
+        // refusal is a flag; both are absent from rows from before.
+        assert_eq!(
+            row(None, false, false, false, Some("INT")).encode(),
+            r#"{"event":"command_ran","target":"root@web1(b1)","line":"df -h","command":"/usr/bin/df -h","set":"ops","status":null,"timed_out":false,"killed":false,"signal":"INT","refused":false,"job":3}"#
+        );
+        assert_eq!(
+            row(None, false, false, true, None).encode(),
+            r#"{"event":"command_ran","target":"root@web1(b1)","line":"df -h","command":"/usr/bin/df -h","set":"ops","status":null,"timed_out":false,"killed":false,"refused":true,"job":3}"#
+        );
+        assert_eq!(
+            row(None, false, false, false, None).encode(),
+            r#"{"event":"command_ran","target":"root@web1(b1)","line":"df -h","command":"/usr/bin/df -h","set":"ops","status":null,"timed_out":false,"killed":false,"refused":false,"job":3}"#
         );
         let denied = Audit::CommandDenied {
             target: "root@web1(b1)".into(),
@@ -1074,6 +1129,20 @@ mod tests {
         // The bastion's own stop says so over the time limit, as over a status.
         assert!(en(&ran(None, true, true)).ends_with("stopped by rkill"));
         assert_eq!(
+            en(&row(None, false, false, false, Some("INT"))),
+            r#"Ran "df -h" (job 3) on root@web1(b1) as "/usr/bin/df -h" (set 'ops'), killed by signal INT"#
+        );
+        assert_eq!(
+            en(&row(None, false, false, true, None)),
+            r#"Ran "df -h" (job 3) on root@web1(b1) as "/usr/bin/df -h" (set 'ops'), the target refused to run it"#
+        );
+        // The name is text from the target, kept as it came: shown with its
+        // control characters escaped, as every other field is.
+        assert_eq!(
+            en(&row(None, false, false, false, Some("\x1b[31mINT"))),
+            r#"Ran "df -h" (job 3) on root@web1(b1) as "/usr/bin/df -h" (set 'ops'), killed by signal \u{1b}[31mINT"#
+        );
+        assert_eq!(
             en(&denied),
             r#"Refused "rm -rf /" on root@web1(b1): unknown command"#
         );
@@ -1083,6 +1152,7 @@ mod tests {
                 ran(None, false, false),
                 ran(None, true, false),
                 ran(None, false, true),
+                row(None, false, false, true, None),
                 denied.clone(),
                 Audit::CommandShell {
                     target: "root@web1(b1)".into(),
@@ -1096,15 +1166,24 @@ mod tests {
                 );
                 assert!(!text.contains('{'), "{lang}: {text}");
             }
-            // Every ending names the job.
+            // Every ending names the job, and a signal is named as it came:
+            // one russh does not know is shown verbatim.
             for event in [
                 ran(Some(0), false, false),
                 ran(None, false, false),
                 ran(None, true, false),
                 ran(None, false, true),
+                row(None, false, false, false, Some("USR1@openssh.com")),
+                row(None, false, false, true, None),
             ] {
                 let text = render(&event.encode(), lang.strings());
                 assert!(text.contains('3'), "{lang}: {text}");
+                if let Audit::CommandRan {
+                    signal: Some(name), ..
+                } = event
+                {
+                    assert!(text.contains(&name), "{lang}: {text}");
+                }
             }
         }
     }
@@ -1118,6 +1197,13 @@ mod tests {
             render(old, Lang::En.strings()),
             r#"Ran "df -h" on root@web1(b1) as "/usr/bin/df -h" (set 'ops'), exit status 0"#
         );
+        // One that ended without a status, from before the ending was kept:
+        // still "ended with no exit status" — nothing in it says which.
+        let old_none = r#"{"event":"command_ran","target":"root@web1(b1)","line":"df -h","command":"/usr/bin/df -h","set":"ops","status":null,"timed_out":false}"#;
+        assert_eq!(
+            render(old_none, Lang::En.strings()),
+            r#"Ran "df -h" on root@web1(b1) as "/usr/bin/df -h" (set 'ops'), ended with no exit status"#
+        );
         let no_job = Audit::CommandRan {
             target: "root@web1(b1)".into(),
             line: "df -h".into(),
@@ -1126,11 +1212,13 @@ mod tests {
             status: Some(0),
             timed_out: false,
             killed: false,
+            signal: None,
+            refused: false,
             job: None,
         };
         assert_eq!(
             no_job.encode(),
-            r#"{"event":"command_ran","target":"root@web1(b1)","line":"df -h","command":"/usr/bin/df -h","set":"ops","status":0,"timed_out":false,"killed":false}"#
+            r#"{"event":"command_ran","target":"root@web1(b1)","line":"df -h","command":"/usr/bin/df -h","set":"ops","status":0,"timed_out":false,"killed":false,"refused":false}"#
         );
     }
 

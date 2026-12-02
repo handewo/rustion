@@ -350,5 +350,7 @@ pub const ZH_HANS: Strings = Strings {
     a_command_timed_out: "在 {target} 上运行 {line}{job}，即 {command}（命令集 '{set}'），到达时间上限被停止",
     a_command_denied: "在 {target} 上拒绝了 {line}: {reason}",
     a_command_killed: "在 {target} 上运行 {line}{job}，即 {command}（命令集 '{set}'），被 rkill 停止",
+    a_command_signalled: "在 {target} 上运行 {line}{job}，即 {command}（命令集 '{set}'），被信号 {signal} 终止",
+    a_command_refused: "在 {target} 上运行 {line}{job}，即 {command}（命令集 '{set}'），目标拒绝运行",
     a_job: "（任务 {number}）",
 };
