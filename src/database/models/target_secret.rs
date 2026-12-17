@@ -1,3 +1,4 @@
+pub(crate) use crate::database::entity::target_secret::BecomeMethod;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -9,6 +10,9 @@ pub struct TargetSecret {
     pub is_active: bool,
     pub updated_by: Uuid,
     pub updated_at: i64,
+    /// How the limited shell may become another user through this binding;
+    /// `None` means become is off for it.
+    pub become_method: Option<BecomeMethod>,
 }
 
 /// For login to remote target
@@ -89,14 +93,21 @@ pub struct TargetSecretName {
     pub target_name: String,
     pub secret_id: Uuid,
     pub secret_user: String,
+    /// The binding's become method; what the limited shell reads to know whether
+    /// and how `become` may run here.
+    pub become_method: Option<BecomeMethod>,
 }
 
+/// One secret as the bind screen lists it for a target. `become_method` is the
+/// binding's method when `is_bound`; on an unbound secret there is no row and it
+/// is `None`.
 #[derive(Debug, Clone, Serialize, Deserialize, sea_orm::FromQueryResult)]
 pub struct SecretInfo {
     pub id: Uuid,
     pub name: String,
     pub user: String,
     pub is_bound: bool,
+    pub become_method: Option<BecomeMethod>,
 }
 
 impl From<crate::database::entity::secret::Model> for Secret {
@@ -143,6 +154,7 @@ impl From<crate::database::entity::target_secret::Model> for TargetSecret {
             is_active: m.is_active,
             updated_by: m.updated_by,
             updated_at: m.updated_at,
+            become_method: m.become_method,
         }
     }
 }
@@ -159,6 +171,7 @@ impl TargetSecret {
             is_active: Set(self.is_active),
             updated_by: Set(self.updated_by),
             updated_at: Set(self.updated_at),
+            become_method: Set(self.become_method),
         }
     }
 }

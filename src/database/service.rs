@@ -1,8 +1,8 @@
 use log::info;
 use std::sync::Arc;
 
-use crate::database::{DatabaseRepository, create_repository};
 use crate::database::error::DatabaseError;
+use crate::database::{DatabaseRepository, create_repository};
 
 /// Database service that provides high-level operations
 #[derive(Clone)]

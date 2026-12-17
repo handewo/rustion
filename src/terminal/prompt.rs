@@ -1,6 +1,4 @@
-use reedline::{
-    DefaultPrompt, DefaultPromptSegment, Prompt, PromptEditMode, PromptHistorySearch,
-};
+use reedline::{DefaultPrompt, DefaultPromptSegment, Prompt, PromptEditMode, PromptHistorySearch};
 use std::borrow::Cow;
 
 /// The prompt text is shown verbatim — it may carry its own status colours —
@@ -38,8 +36,7 @@ impl Prompt for PlainPrompt {
         self.default.render_prompt_multiline_indicator()
     }
     fn render_prompt_history_search_indicator(&self, search: PromptHistorySearch) -> Cow<'_, str> {
-        self.default
-            .render_prompt_history_search_indicator(search)
+        self.default.render_prompt_history_search_indicator(search)
     }
 }
 

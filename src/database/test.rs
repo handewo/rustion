@@ -17,10 +17,10 @@ use crate::database::entity::{
 use crate::database::error::DatabaseError;
 use crate::database::fixture::{self, *};
 use crate::database::models::{
-    Dependents, EventKind, EventLog, GroupType, HistoryScope, NamePtype, Ptype, RecordingStatus,
-    SessionRecording,
+    BecomeMethod, Dependents, EventKind, EventLog, GroupType, HistoryScope, NamePtype, Ptype,
+    RecordingStatus, SessionRecording,
 };
-use crate::database::{DatabaseRepository, Uuid};
+use crate::database::{DatabaseRepository, Uuid, create_repository};
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::EntityTrait;
 use std::collections::{HashMap, HashSet};
@@ -909,6 +909,151 @@ async fn upsert_binding_preserves_the_id_across_a_toggle() {
 
     assert!(repo.delete_target_secret(fresh.id).await.unwrap().is_some());
     assert!(repo.delete_target_secret(fresh.id).await.unwrap().is_none());
+}
+
+/// `set_become_method`, read back through every read the limited shell and the
+/// bind screen make.
+#[tokio::test]
+async fn a_binding_keeps_its_become_method() {
+    let db = fixture::seed().await;
+    let repo = db.repo();
+    let f = &db.fixture;
+    let (mars1, s_mon) = (f.target("mars1"), f.secret(S_MON));
+    let binding = repo
+        .list_target_secrets(false)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| b.target_id == mars1 && b.secret_id == s_mon)
+        .unwrap();
+    assert_eq!(binding.become_method, None, "the fixture writes no method");
+
+    repo.set_become_method(mars1, s_mon, Some(BecomeMethod::Sudo), f.admin_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Every read the shell and the bind screen make carries it.
+    let names = repo
+        .list_targets_by_ids(vec![binding.id], Uuid::nil(), false)
+        .await
+        .unwrap();
+    assert_eq!(names[0].become_method, Some(BecomeMethod::Sudo));
+    let infos = repo.list_secrets_by_target_id(mars1).await.unwrap();
+    assert_eq!(
+        infos.iter().find(|s| s.id == s_mon).unwrap().become_method,
+        Some(BecomeMethod::Sudo)
+    );
+    assert!(
+        infos
+            .iter()
+            .filter(|s| s.id != s_mon)
+            .all(|s| s.become_method.is_none())
+    );
+    let rows = repo.list_target_secrets(false).await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|b| b.id == binding.id)
+            .unwrap()
+            .become_method,
+        Some(BecomeMethod::Sudo)
+    );
+    assert!(
+        rows.iter()
+            .filter(|b| b.id != binding.id)
+            .all(|b| b.become_method.is_none())
+    );
+}
+
+#[tokio::test]
+async fn set_become_method_writes_stamps_and_finds_nothing_for_an_unknown_pair() {
+    let db = fixture::seed().await;
+    let repo = db.repo();
+    let f = &db.fixture;
+    let (mars1, s_mon) = (f.target("mars1"), f.secret(S_MON));
+    let before = repo
+        .list_target_secrets(false)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| b.target_id == mars1 && b.secret_id == s_mon)
+        .unwrap();
+    let row = repo
+        .set_become_method(mars1, s_mon, Some(BecomeMethod::Su), f.admin_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.become_method, row.updated_by, row.id),
+        (Some(BecomeMethod::Su), f.admin_id, before.id)
+    );
+    assert!(row.updated_at >= before.updated_at);
+    let row = repo
+        .set_become_method(mars1, s_mon, None, f.admin_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.become_method, None);
+    // No row has the pair: `sun` is bound to `s_root`, `mars1` is not.
+    assert!(
+        repo.set_become_method(mars1, f.secret(S_ROOT), Some(BecomeMethod::Su), f.admin_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_method_survives_a_binding_toggled_off_and_on() {
+    let db = fixture::seed().await;
+    let repo = db.repo();
+    let f = &db.fixture;
+    let (mars1, s_mon) = (f.target("mars1"), f.secret(S_MON));
+    repo.set_become_method(mars1, s_mon, Some(BecomeMethod::Sudo), f.admin_id)
+        .await
+        .unwrap()
+        .unwrap();
+    repo.upsert_target_secret(mars1, s_mon, false, f.admin_id)
+        .await
+        .unwrap();
+    // An inactive binding still has its row: the method can be set while off.
+    let row = repo
+        .set_become_method(mars1, s_mon, Some(BecomeMethod::Su), f.admin_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.become_method, Some(BecomeMethod::Su));
+    repo.upsert_target_secret(mars1, s_mon, true, f.admin_id)
+        .await
+        .unwrap();
+    let rows: Vec<_> = repo
+        .list_target_secrets(true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.target_id == mars1 && b.secret_id == s_mon)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].become_method, Some(BecomeMethod::Su));
+}
+
+#[tokio::test]
+async fn an_old_database_gets_the_column_on_start() {
+    use sea_orm::ConnectionTrait;
+
+    let db = fixture::seed().await;
+    // The bundled SQLite is 3.46: DROP COLUMN needs 3.35.
+    let conn = sea_orm::Database::connect(&db.url).await.unwrap();
+    conn.execute_unprepared("ALTER TABLE target_secret DROP COLUMN become_method")
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    // Declared after `db`: the temp dir lives as long as `db` does. Opening
+    // the repository is where the schema is completed.
+    let reopened = create_repository(&db.url).await.unwrap();
+    let rows = reopened.list_target_secrets(false).await.unwrap();
+    assert_eq!(rows.len(), TARGET_SECRETS);
+    assert!(rows.iter().all(|b| b.become_method.is_none()));
 }
 
 // ------------------------------------------------------------ casbin_rule reads
@@ -2293,7 +2438,10 @@ async fn history_round_trips_oldest_first_and_keeps_a_given_stamp() {
         say(repo, f.user(JOHN), HistoryScope::Limited, line).await;
     }
 
-    let rows = repo.list_history(f.user(JOHN), HistoryScope::Limited).await.unwrap();
+    let rows = repo
+        .list_history(f.user(JOHN), HistoryScope::Limited)
+        .await
+        .unwrap();
     let lines: Vec<&str> = rows.iter().map(|h| h.command_line.as_str()).collect();
     assert_eq!(lines, ["cd /var/log", "tail -f messages", "exit"]);
     let ids: Vec<i64> = rows.iter().map(|h| h.id).collect();
@@ -2311,11 +2459,17 @@ async fn history_round_trips_oldest_first_and_keeps_a_given_stamp() {
     })
     .await
     .unwrap();
-    let rows = repo.list_history(f.user(JOHN), HistoryScope::Limited).await.unwrap();
+    let rows = repo
+        .list_history(f.user(JOHN), HistoryScope::Limited)
+        .await
+        .unwrap();
     assert_eq!(rows.last().unwrap().created_at, 1234567890);
 
     repo.delete_history(rows[1].id).await.unwrap();
-    let rows = repo.list_history(f.user(JOHN), HistoryScope::Limited).await.unwrap();
+    let rows = repo
+        .list_history(f.user(JOHN), HistoryScope::Limited)
+        .await
+        .unwrap();
     let lines: Vec<&str> = rows.iter().map(|h| h.command_line.as_str()).collect();
     assert_eq!(lines, ["cd /var/log", "exit", "an old line replayed"]);
 }
@@ -2334,7 +2488,10 @@ async fn history_keeps_users_and_scopes_apart() {
     say(repo, f.user(JOHN), HistoryScope::Selector, "mars1").await;
     say(repo, f.user(MIKE), HistoryScope::Limited, "df -h").await;
 
-    let john_limited = repo.list_history(f.user(JOHN), HistoryScope::Limited).await.unwrap();
+    let john_limited = repo
+        .list_history(f.user(JOHN), HistoryScope::Limited)
+        .await
+        .unwrap();
     assert_eq!(john_limited.len(), 2);
     assert!(john_limited.iter().all(|h| h.command_line != "users"));
     assert_eq!(
@@ -2351,7 +2508,10 @@ async fn history_keeps_users_and_scopes_apart() {
             .len(),
         1
     );
-    let mike = repo.list_history(f.user(MIKE), HistoryScope::Limited).await.unwrap();
+    let mike = repo
+        .list_history(f.user(MIKE), HistoryScope::Limited)
+        .await
+        .unwrap();
     assert_eq!(mike.len(), 1);
     assert_eq!(mike[0].command_line, "df -h");
 }
@@ -2374,7 +2534,10 @@ async fn pruning_keeps_the_newest_rows_for_that_user_and_scope_only() {
         .await
         .unwrap();
 
-    let rows = repo.list_history(f.user(JOHN), HistoryScope::Limited).await.unwrap();
+    let rows = repo
+        .list_history(f.user(JOHN), HistoryScope::Limited)
+        .await
+        .unwrap();
     let lines: Vec<&str> = rows.iter().map(|h| h.command_line.as_str()).collect();
     assert_eq!(lines, ["three", "four", "five"], "newest kept");
     // Untouched neighbours.

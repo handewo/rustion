@@ -38,11 +38,9 @@ pub(super) async fn shell<B>(
             ColumnarMenu::default().with_name("completion_menu"),
         )))
         .with_partial_completions(true)
-        .with_history(crate::server::app::history::history(
-            &backend,
-            user_id,
-            HistoryScope::Admin,
-        ).await);
+        .with_history(
+            crate::server::app::history::history(&backend, user_id, HistoryScope::Admin).await,
+        );
 
     let mut keybindings = default_emacs_keybindings();
     add_menu_keybindings(&mut keybindings);

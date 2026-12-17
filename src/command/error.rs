@@ -103,6 +103,11 @@ pub enum ConfigError {
     /// Aliases are `[A-Za-z0-9._+-]`, not starting with `-`.
     #[error("invalid alias `{0}`")]
     InvalidAlias(String),
+    /// A `become` entry is a user name: 1 to 32 of `[A-Za-z0-9._-]`, not
+    /// starting with `-`. It is typed at a prompt and handed to `su`/`sudo` as
+    /// one word, so it must lex as one.
+    #[error("command `{alias}`: invalid become user `{user}`")]
+    InvalidBecome { alias: String, user: String },
     /// A pipeline never has a pty: its output is a pipe. Were the command
     /// allowed both, `alias | next` would fail on the target for want of a
     /// terminal, and only when a user typed it.
@@ -139,4 +144,8 @@ pub enum Rejection {
     /// A `pty` command somewhere but first: it would run without a terminal.
     #[error("needs a terminal and must come first")]
     PtyNotFirst,
+    /// The command's `become` list does not name the user at the prompt. The
+    /// list is the set's; for an empty one, the binding user alone.
+    #[error("does not run as the user at the prompt")]
+    NotAsUser { alias: String, users: Vec<String> },
 }

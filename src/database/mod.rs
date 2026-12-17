@@ -25,9 +25,10 @@ use crate::database::{
 };
 use async_trait::async_trait;
 use models::{
-    CasbinName, CasbinRule, CasbinRuleGroup, CommandHistory, CommandSet, Dependents, EventLog,
-    GroupType, HistoryScope, NamePtype, ObjectGroup, PermissionPolicy, Ptype, RecordingView, Role,
-    Secret, SecretInfo, SessionRecording, Target, TargetInfo, TargetSecret, TargetSecretName, User,
+    BecomeMethod, CasbinName, CasbinRule, CasbinRuleGroup, CommandHistory, CommandSet, Dependents,
+    EventLog, GroupType, HistoryScope, NamePtype, ObjectGroup, PermissionPolicy, Ptype,
+    RecordingView, Role, Secret, SecretInfo, SessionRecording, Target, TargetInfo, TargetSecret,
+    TargetSecretName, User,
 };
 pub use uuid::Uuid;
 
@@ -159,7 +160,10 @@ pub trait DatabaseRepository: Send + Sync {
     /// Aggregated in SQL, so the spelling is backend-specific
     /// (`GROUP_CONCAT` vs `STRING_AGG`); a user with no roles gets an empty
     /// string, not a missing row.
-    async fn list_users_with_role(&self, active_only: bool) -> Result<Vec<UserWithRole>, DatabaseError>;
+    async fn list_users_with_role(
+        &self,
+        active_only: bool,
+    ) -> Result<Vec<UserWithRole>, DatabaseError>;
 
     // ---------------------------------------------------------------- targets
 
@@ -167,10 +171,17 @@ pub trait DatabaseRepository: Send + Sync {
     ///
     /// `port` is `i32` in storage because sea-orm cannot read a `u16` on
     /// PostgreSQL; [`Target`] narrows it back on the way out.
-    async fn create_target(&self, target: target_entity::ActiveModel) -> Result<Target, DatabaseError>;
+    async fn create_target(
+        &self,
+        target: target_entity::ActiveModel,
+    ) -> Result<Target, DatabaseError>;
 
     /// Look up one target by its own id.
-    async fn get_target_by_id(&self, id: Uuid, active_only: bool) -> Result<Option<Target>, DatabaseError>;
+    async fn get_target_by_id(
+        &self,
+        id: Uuid,
+        active_only: bool,
+    ) -> Result<Option<Target>, DatabaseError>;
 
     /// Look up the target reached through one `target_secret` binding.
     ///
@@ -196,7 +207,10 @@ pub trait DatabaseRepository: Send + Sync {
     ) -> Result<Vec<Target>, DatabaseError>;
 
     /// Apply a partial update and return the whole stored row.
-    async fn update_target(&self, target: target_entity::ActiveModel) -> Result<Target, DatabaseError>;
+    async fn update_target(
+        &self,
+        target: target_entity::ActiveModel,
+    ) -> Result<Target, DatabaseError>;
 
     /// Delete a target, returning what went with it; `None` when no such row.
     ///
@@ -256,7 +270,10 @@ pub trait DatabaseRepository: Send + Sync {
     /// screen's checkbox list, which needs the unbound ones to offer them.
     /// `is_bound` comes from a left join and counts only *active* bindings, so a
     /// deactivated binding reads as unbound. Carries no ciphertext.
-    async fn list_secrets_by_target_id(&self, target_id: Uuid) -> Result<Vec<SecretInfo>, DatabaseError>;
+    async fn list_secrets_by_target_id(
+        &self,
+        target_id: Uuid,
+    ) -> Result<Vec<SecretInfo>, DatabaseError>;
 
     // ---------------------------------------------------------- target_secrets
     // The junction table: one row means "this credential may be used to reach
@@ -265,7 +282,10 @@ pub trait DatabaseRepository: Send + Sync {
     // rather than a target or a secret on its own.
 
     /// All bindings, ordered by target then secret. Ids only, no labels.
-    async fn list_target_secrets(&self, active_only: bool) -> Result<Vec<TargetSecret>, DatabaseError>;
+    async fn list_target_secrets(
+        &self,
+        active_only: bool,
+    ) -> Result<Vec<TargetSecret>, DatabaseError>;
 
     /// Insert a binding and return the stored row.
     ///
@@ -314,6 +334,22 @@ pub trait DatabaseRepository: Send + Sync {
         updated_by: Uuid,
     ) -> Result<(), DatabaseError>;
 
+    /// Set how the limited shell may become another user through a binding;
+    /// `None` turns become off for it. Returns the updated row, or `None` when
+    /// no binding has the `(target_id, secret_id)` pair.
+    ///
+    /// Keyed on the pair for the same reason [`Self::upsert_target_secret`] is:
+    /// that is what the bind screen's Options pane has in hand. The row is
+    /// found whether active or not — the method is a property of the binding,
+    /// and an admin may set it before turning the binding on.
+    async fn set_become_method(
+        &self,
+        target_id: Uuid,
+        secret_id: Uuid,
+        method: Option<BecomeMethod>,
+        updated_by: Uuid,
+    ) -> Result<Option<TargetSecret>, DatabaseError>;
+
     // ------------------------------------------------------------ casbin_rule
     // The RBAC table. `ptype` says how to read `v0`..`v5`: `p` is a permission
     // policy (subject, object, action, serialized `ExtendPolicy`), `g1` binds a
@@ -326,7 +362,10 @@ pub trait DatabaseRepository: Send + Sync {
     async fn list_casbin_rules(&self) -> Result<Vec<CasbinRule>, DatabaseError>;
 
     /// Every rule of one `ptype`, raw ids and no labels.
-    async fn list_casbin_rules_by_ptype(&self, ptype: Ptype) -> Result<Vec<CasbinRule>, DatabaseError>;
+    async fn list_casbin_rules_by_ptype(
+        &self,
+        ptype: Ptype,
+    ) -> Result<Vec<CasbinRule>, DatabaseError>;
 
     /// Group-membership rules of one `ptype`, with a display label on each side.
     ///
@@ -400,8 +439,10 @@ pub trait DatabaseRepository: Send + Sync {
     // against rename, re-type and deletion.
 
     /// Insert a name and return the stored row.
-    async fn create_casbin_name(&self, name: casbin_name::ActiveModel)
-    -> Result<CasbinName, DatabaseError>;
+    async fn create_casbin_name(
+        &self,
+        name: casbin_name::ActiveModel,
+    ) -> Result<CasbinName, DatabaseError>;
 
     /// Apply a partial update and return the whole stored row.
     ///
@@ -409,8 +450,10 @@ pub trait DatabaseRepository: Send + Sync {
     /// [`error::DatabaseError::InternalTypeModification`]. Only an explicit `Set`
     /// that reaches `ptype` or `name` counts, so an edit that just toggles
     /// `is_active` on an internal row is allowed.
-    async fn update_casbin_name(&self, name: casbin_name::ActiveModel)
-    -> Result<CasbinName, DatabaseError>;
+    async fn update_casbin_name(
+        &self,
+        name: casbin_name::ActiveModel,
+    ) -> Result<CasbinName, DatabaseError>;
 
     /// Delete a name, returning what went with it; `None` when no such row.
     ///
@@ -428,7 +471,10 @@ pub trait DatabaseRepository: Send + Sync {
     ///
     /// Used at startup to find the built-in actions and objects, whose ids are
     /// not known ahead of time. Names are unique.
-    async fn get_casbin_name_by_name(&self, name: &str) -> Result<Option<CasbinName>, DatabaseError>;
+    async fn get_casbin_name_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<CasbinName>, DatabaseError>;
 
     /// Every name of one `ptype`, unordered. No in-tree caller at present.
     async fn list_casbin_names_by_ptype(
@@ -454,7 +500,8 @@ pub trait DatabaseRepository: Send + Sync {
     ///
     /// Batch path: writes `updated_at` as given. See the note on the other
     /// `*_batch` methods below.
-    async fn create_casbin_names_batch(&self, names: Vec<CasbinName>) -> Result<u64, DatabaseError>;
+    async fn create_casbin_names_batch(&self, names: Vec<CasbinName>)
+    -> Result<u64, DatabaseError>;
 
     // ------------------------------------------------------------ command_set
     // The limited shell's command sets. A set is granted like an action, so
@@ -462,10 +509,16 @@ pub trait DatabaseRepository: Send + Sync {
     // here must be followed by `HandlerBackend::reload_policies`.
 
     /// Insert a set and return the stored row. The caller checks `config`.
-    async fn create_command_set(&self, set: command_set::ActiveModel) -> Result<CommandSet, DatabaseError>;
+    async fn create_command_set(
+        &self,
+        set: command_set::ActiveModel,
+    ) -> Result<CommandSet, DatabaseError>;
 
     /// Apply a partial update and return the whole stored row.
-    async fn update_command_set(&self, set: command_set::ActiveModel) -> Result<CommandSet, DatabaseError>;
+    async fn update_command_set(
+        &self,
+        set: command_set::ActiveModel,
+    ) -> Result<CommandSet, DatabaseError>;
 
     /// Delete a set and the `casbin_rule` rows naming it, in one transaction,
     /// returning what went with it; `None` when no such row.
@@ -528,8 +581,7 @@ pub trait DatabaseRepository: Send + Sync {
     async fn delete_history(&self, id: i64) -> Result<(), DatabaseError>;
 
     /// Empty that `(user, scope)` pair — reedline's `clear`.
-    async fn clear_history(&self, user_id: Uuid, scope: HistoryScope)
-    -> Result<(), DatabaseError>;
+    async fn clear_history(&self, user_id: Uuid, scope: HistoryScope) -> Result<(), DatabaseError>;
 
     // ------------------------------------------------------ session_recording
 
@@ -625,7 +677,8 @@ pub trait DatabaseRepository: Send + Sync {
     /// Callers must call [`crate::server::HandlerBackend::reload_policies`]
     /// afterwards; the graphs and policies are cached and will not see these
     /// rows.
-    async fn create_casbin_rules_batch(&self, rules: Vec<CasbinRule>) -> Result<u64, DatabaseError>;
+    async fn create_casbin_rules_batch(&self, rules: Vec<CasbinRule>)
+    -> Result<u64, DatabaseError>;
 
     // ------------------------------------------------- authorization readers
 

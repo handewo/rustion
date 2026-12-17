@@ -2,7 +2,9 @@
 //! `tokio::io::duplex`. The target records what reaches it, so the tests can
 //! assert on the exact exec string, the pty request, the input and EOF.
 
+use super::commands::in_become;
 use super::run::{self, CommandInput, Job, Outcome, ShellInput, Terminal};
+use crate::database::models::BecomeMethod;
 use bytes::Bytes;
 use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
 use russh::server::{self as ru_server, Auth, Msg, Session};
@@ -33,6 +35,10 @@ struct Target {
     /// Whether the shell's own queries (`cd -- ... && pwd -P`) are answered
     /// more slowly than their timeout: to the shell, not answered at all.
     slow_queries: Arc<std::sync::atomic::AtomicBool>,
+    /// The users the fake can be become into, and the home each switch
+    /// probe (`cd && pwd -P` inside the become) answers. A user not here
+    /// gets the program's own refusal.
+    become_homes: Arc<Mutex<std::collections::HashMap<String, String>>>,
 }
 
 impl Target {
@@ -53,8 +59,10 @@ impl Target {
                 ("/var/log", "/var/log"),
                 ("/var/log/nginx", "/var/log/nginx"),
                 ("/home/u", "/home/u"),
+                ("/home/oper", "/home/oper"),
                 ("/etc", "/etc"),
                 ("/var/log/gone", "/var/log/gone"),
+                ("/srv", "/srv"),
                 ("/", "/"),
             ]
             .into_iter()
@@ -69,6 +77,33 @@ fn finish(session: &mut Session, channel: ChannelId, status: u32) -> Result<(), 
     session.exit_status_request(channel, status)?;
     session.eof(channel)?;
     session.close(channel)
+}
+
+/// A word as [`sh_quote`](super::commands::sh_quote) wrote it, read back.
+fn unquote_sh(s: &str) -> String {
+    s.strip_prefix('\'')
+        .and_then(|r| r.strip_suffix('\''))
+        .map_or_else(|| s.to_owned(), |inner| inner.replace("'\\''", "'"))
+}
+
+/// What the fake should run: a become form unwrapped to the inner `/bin/sh
+/// -c`'s command and the user it runs as; anything else as it is.
+fn unwrap_become(cmd: &str) -> (String, Option<(String, BecomeMethod)>) {
+    if let Some(rest) = cmd.strip_prefix("sudo -n -u ")
+        && let Some((user, quoted)) = rest.split_once(" -- /bin/sh -c ")
+    {
+        return (
+            unquote_sh(quoted),
+            Some((user.to_owned(), BecomeMethod::Sudo)),
+        );
+    }
+    if let Some(rest) = cmd.strip_prefix("su ")
+        && let Some((user, quoted)) = rest.split_once(" -c ")
+        && let Some(inner) = unquote_sh(quoted).strip_prefix("/bin/sh -c ")
+    {
+        return (unquote_sh(inner), Some((user.to_owned(), BecomeMethod::Su)));
+    }
+    (cmd.to_owned(), None)
 }
 
 impl ru_server::Handler for Target {
@@ -133,8 +168,7 @@ impl ru_server::Handler for Target {
         // A test can make the target answer the shell's own queries more
         // slowly than their timeout (50ms under the test harness), which
         // is indistinguishable from a target that does not answer at all.
-        if self.slow_queries.load(std::sync::atomic::Ordering::Relaxed)
-            && cmd.contains("&& pwd -P")
+        if self.slow_queries.load(std::sync::atomic::Ordering::Relaxed) && cmd.contains("&& pwd -P")
         {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -149,15 +183,40 @@ impl ru_server::Handler for Target {
         session.channel_success(channel)?;
         // A run is `cd -- '<pwd>' || exit 125; <program>`, a `cd` query
         // `cd -- '<pwd>' && cd -- '<named>' && pwd -P`. The program is what
-        // follows the last of those.
-        let program = match cmd.split_once("|| exit 125; ") {
+        // follows the last of those — a run's `cd` prefix comes off first,
+        // as it is never inside the become — and a become form is unwrapped
+        // to what it wraps.
+        let rest = match cmd.split_once("|| exit 125; ") {
             Some((_, rest)) => rest.to_owned(),
-            None => cmd.rsplit("&& ").next().unwrap_or(&cmd).to_owned(),
+            None => cmd.clone(),
         };
+        let (bare, as_who) = unwrap_become(&rest);
+        // The switch probe, `cd && pwd -P` inside the become: the home the
+        // user can be become into, or the program's own words.
+        if bare == "cd && pwd -P" {
+            let (user, method) = as_who.as_ref().expect("the probe always comes wrapped");
+            return match self.become_homes.lock().unwrap().get(user) {
+                Some(home) => {
+                    session.data(channel, Bytes::from(format!("{home}\n")))?;
+                    finish(session, channel, 0)
+                }
+                None => {
+                    let words = match method {
+                        BecomeMethod::Su => format!("su: user {user} does not exist\n"),
+                        BecomeMethod::Sudo => format!("sudo: unknown user: {user}\n"),
+                    };
+                    session.extended_data(channel, 1, Bytes::from(words))?;
+                    finish(session, channel, 1)
+                }
+            };
+        }
+        let program = bare.rsplit("&& ").next().unwrap_or(&bare).to_owned();
         *self.program.lock().unwrap() = program.clone();
         // The working directory the line starts from: a directory the fake
         // does not know fails, as it would on a real target, and a run then
-        // reports the sentinel of its own accord.
+        // reports the sentinel of its own accord. A wrapped `cd` query starts
+        // with `sudo`/`su`, so it is skipped: the fake enters no directory
+        // in a become.
         if let Some(dir) = cmd
             .strip_prefix("cd -- '")
             .and_then(|r| r.split('\'').next())
@@ -172,7 +231,7 @@ impl ru_server::Handler for Target {
             return finish(session, channel, status);
         }
         match program.as_str() {
-            "pwd -P" if !cmd.contains("&&") => {
+            "pwd -P" if !bare.contains("&&") => {
                 session.data(channel, Bytes::from_static(b"/home/u\n"))?;
                 finish(session, channel, 0)
             }
@@ -181,7 +240,7 @@ impl ru_server::Handler for Target {
             "pwd -P" => {
                 // The suffix strip takes the closing quote with it, so
                 // what follows the last `cd -- '` is the directory as-is.
-                let dir = cmd
+                let dir = bare
                     .strip_suffix("' && pwd -P")
                     .and_then(|r| r.rsplit("cd -- '").next())
                     .map(str::to_owned)
@@ -202,6 +261,12 @@ impl ru_server::Handler for Target {
                         finish(session, channel, 1)
                     }
                 }
+            }
+            // Root as the binding user, the become's user inside it.
+            "/usr/bin/whoami" => {
+                let who = as_who.as_ref().map_or("root", |(user, _)| user.as_str());
+                session.data(channel, Bytes::from(format!("{who}\n")))?;
+                finish(session, channel, 0)
             }
             "/bin/echo hi" => {
                 session.data(channel, Bytes::from_static(b"hi\nthere\n"))?;
@@ -295,7 +360,11 @@ impl ru_client::Handler for AnyHostKey {
 
 /// A client connection to a fresh fake target.
 async fn connect() -> (ru_client::Handle<AnyHostKey>, Target) {
-    let target = Target::default();
+    connect_to(Target::default()).await
+}
+
+/// A client connection to a fake target built to the test's liking.
+async fn connect_to(target: Target) -> (ru_client::Handle<AnyHostKey>, Target) {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
     let config = Arc::new(ru_server::Config {
         keys: vec![key],
@@ -354,9 +423,16 @@ impl Running {
                 stdin,
                 timeout,
             };
-            run::run(channel, job, &shell_task, &mut from_user, &mut kill_rx, &out_tx)
-                .await
-                .expect("run")
+            run::run(
+                channel,
+                job,
+                &shell_task,
+                &mut from_user,
+                &mut kill_rx,
+                &out_tx,
+            )
+            .await
+            .expect("run")
         });
         Self {
             shell,
@@ -522,7 +598,14 @@ async fn a_second_kill_of_the_same_job_is_not_an_error() {
     run.kill.send(()).await.unwrap();
     run.kill.send(()).await.unwrap();
     assert_eq!(run.finish().await.0, Outcome::Killed);
-    assert_eq!(target.seen().iter().filter(|e| matches!(e, Ev::Signal(_))).count(), 1);
+    assert_eq!(
+        target
+            .seen()
+            .iter()
+            .filter(|e| matches!(e, Ev::Signal(_)))
+            .count(),
+        1
+    );
 }
 
 /// The target reports the command dead of a signal, then sends a status
@@ -553,7 +636,8 @@ async fn a_channel_closed_with_no_status_ends_the_run_as_closed() {
 #[tokio::test]
 async fn a_user_who_leaves_mid_command_ends_the_run_as_closed() {
     let (client, _) = connect().await;
-    let mut run = Running::start(&client, "cd -- '/' && /bin/echo hi", false, false, NO_LIMIT).await;
+    let mut run =
+        Running::start(&client, "cd -- '/' && /bin/echo hi", false, false, NO_LIMIT).await;
     run.out.close();
     assert_eq!(run.finish().await.0, Outcome::Closed);
 }
@@ -581,6 +665,80 @@ async fn queries_collect_the_output() {
     assert_eq!(outcome, Outcome::Exited(1));
     // The target's stderr is collected, not swallowed.
     assert_eq!(stderr, b"cd: can't cd to /nope\n".to_vec());
+
+    // A become form reaches the target's shell whole: the fake answers the
+    // probe with the user's home, or the program's own words.
+    let target = Target {
+        become_homes: Arc::new(Mutex::new(
+            [("oper".to_owned(), "/home/oper".to_owned())]
+                .into_iter()
+                .collect(),
+        )),
+        ..Default::default()
+    };
+    let (client, _) = connect_to(target).await;
+    for method in [BecomeMethod::Sudo, BecomeMethod::Su] {
+        let channel = client.channel_open_session().await.unwrap();
+        let (outcome, stdout, _) = run::query(
+            channel,
+            &in_become("cd && pwd -P", Some("oper"), Some(method)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (outcome, stdout),
+            (Outcome::Exited(0), b"/home/oper\n".to_vec()),
+            "{method:?}"
+        );
+    }
+    let channel = client.channel_open_session().await.unwrap();
+    let (outcome, _, stderr) = run::query(
+        channel,
+        &in_become("cd && pwd -P", Some("dev"), Some(BecomeMethod::Su)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (outcome, stderr),
+        (
+            Outcome::Exited(1),
+            b"su: user dev does not exist\n".to_vec()
+        )
+    );
+    let channel = client.channel_open_session().await.unwrap();
+    let (outcome, _, stderr) = run::query(
+        channel,
+        &in_become("cd && pwd -P", Some("dev"), Some(BecomeMethod::Sudo)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (outcome, stderr),
+        (Outcome::Exited(1), b"sudo: unknown user: dev\n".to_vec())
+    );
+}
+
+#[test]
+fn the_fake_unwraps_both_become_forms() {
+    let (bare, who) = unwrap_become("sudo -n -u oper -- /bin/sh -c '/usr/bin/whoami'");
+    assert_eq!(
+        (bare.as_str(), who),
+        ("/usr/bin/whoami", Some(("oper".into(), BecomeMethod::Sudo)))
+    );
+    let (bare, who) =
+        unwrap_become(in_become("cd && pwd -P", Some("oper"), Some(BecomeMethod::Su)).as_str());
+    assert_eq!(
+        (bare.as_str(), who),
+        ("cd && pwd -P", Some(("oper".into(), BecomeMethod::Su)))
+    );
+    assert_eq!(
+        unwrap_become("cd -- '/home/u' && pwd -P"),
+        ("cd -- '/home/u' && pwd -P".to_owned(), None)
+    );
+    assert_eq!(
+        unquote_sh("'/bin/sh -c '\\''cd && pwd -P'\\'''"),
+        "/bin/sh -c 'cd && pwd -P'"
+    );
 }
 
 mod through_the_bastion {
@@ -592,7 +750,7 @@ mod through_the_bastion {
         casbin_name, casbin_rule, command_set, secret, target, target_secret,
     };
     use crate::database::fixture::{self, LUKA, PASSWORD};
-    use crate::database::models::{EventKind, HistoryScope, NamePtype, Ptype};
+    use crate::database::models::{BecomeMethod, EventKind, HistoryScope, NamePtype, Ptype};
     use crate::server::{BastionServer, HandlerBackend};
     use russh::keys::{Algorithm, PrivateKey};
     use russh::{ChannelMsg, client as ru_client, server as ru_server};
@@ -601,6 +759,22 @@ mod through_the_bastion {
     use std::time::Duration;
 
     const CONFIG: &str = r#"{"commands":[{"alias":"code125","exec":"/usr/bin/code125","description":"Exits 125"},{"alias":"df","exec":"/usr/bin/df -h","description":"Disk usage","pipeout":true},{"alias":"false","exec":"/bin/false","description":"Fails"},{"alias":"grep","exec":"/usr/bin/grep {{args}}","argsList":["{{name:PATTERN}}"],"pipein":true,"description":"Filters lines"},{"alias":"hang","exec":"/bin/hang","description":"Hangs"},{"alias":"rmdir","exec":"/bin/rmdir /var/log/gone","description":"Deletes /var/log/gone"},{"alias":"gone","exec":"/bin/gone","description":"Closes with no word"},{"alias":"nope","exec":"/bin/nope","description":"Is refused"},{"alias":"sig","exec":"/bin/sig","description":"Dies of a signal"}],"cd":["/var/log(/.*)?"]}"#;
+
+    /// The set the become tests grant. `whoami` names the binding user too,
+    /// so one alias pins both the unwrapped run at the binding prompt and
+    /// the wrapped one in a mode.
+    const BECOME_CONFIG: &str = r#"{"commands":[
+        {"alias":"whoami","exec":"/usr/bin/whoami","description":"Who am I","become":["root","oper"]},
+        {"alias":"df","exec":"/usr/bin/df -h","description":"Disk usage"},
+        {"alias":"hang","exec":"/bin/hang","description":"Hangs","become":["oper"]},
+        {"alias":"rmdir","exec":"/bin/rmdir /var/log/gone","description":"Deletes /var/log/gone","become":["oper"]},
+        {"alias":"devcmd","exec":"/usr/bin/devcmd","description":"A dev command","become":["dev"]}
+    ],"cd":["/srv(/.*)?","/var/log(/.*)?"]}"#;
+
+    /// The top prompt as painted: the green, then the `> ` indicator at
+    /// once. A visit's prompt has `user@target` between the two, so this
+    /// tells the `>` prompt from a `user@target>` one.
+    const TOP_PROMPT: &str = "\x1b[92m\x1b[96m> ";
 
     async fn policy(server: &BastionServer, admin: Uuid, v0: Uuid, v1: Uuid, v2: Uuid) {
         server
@@ -628,19 +802,39 @@ mod through_the_bastion {
         f: &fixture::Fixture,
         user: Uuid,
     ) -> (String, Target) {
+        target_with(server, f, user, CONFIG, None).await
+    }
+
+    /// [`target_with_commands`] with the set's config and the binding's
+    /// become method to the test's liking. The fake can be become into
+    /// `oper`, whose home is `/home/oper`.
+    async fn target_with(
+        server: &BastionServer,
+        f: &fixture::Fixture,
+        user: Uuid,
+        config: &str,
+        method: Option<BecomeMethod>,
+    ) -> (String, Target) {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
         let public = key.public_key().to_openssh().expect("openssh key");
-        let config = Arc::new(ru_server::Config {
+        let config_key = Arc::new(ru_server::Config {
             keys: vec![key],
             ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let fake = Target::default();
+        let fake = Target {
+            become_homes: Arc::new(std::sync::Mutex::new(
+                [("oper".to_owned(), "/home/oper".to_owned())]
+                    .into_iter()
+                    .collect(),
+            )),
+            ..Default::default()
+        };
         let handler = fake.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let (config, handler) = (config.clone(), handler.clone());
+                let (config, handler) = (config_key.clone(), handler.clone());
                 tokio::spawn(
                     async move { ru_server::run_stream(config, socket, handler).await?.await },
                 );
@@ -680,6 +874,7 @@ mod through_the_bastion {
                 target_id: Set(t.id),
                 secret_id: Set(s.id),
                 is_active: Set(true),
+                become_method: Set(method),
                 updated_by: Set(f.admin_id),
                 ..Default::default()
             })
@@ -690,7 +885,7 @@ mod through_the_bastion {
             .create_command_set(command_set::ActiveModel {
                 id: Set(Uuid::now_v7()),
                 name: Set("ops".into()),
-                config: Set(CONFIG.into()),
+                config: Set(config.into()),
                 is_active: Set(true),
                 updated_by: Set(f.admin_id),
                 ..Default::default()
@@ -750,6 +945,81 @@ mod through_the_bastion {
             .unwrap_or_else(|_| panic!("no run row for {line:?}"));
         assert_eq!(rows.len(), 1, "{line:?}: {rows:?}");
         rows.into_iter().next().unwrap()
+    }
+
+    /// Every `command_ran` row of `user`, once there are `at_least` of
+    /// them: the rows land behind the prompt.
+    async fn run_rows(server: &mut BastionServer, user: Uuid, at_least: usize) -> Vec<String> {
+        let wait = async {
+            loop {
+                let rows: Vec<String> = server
+                    .db_repository()
+                    .list_logs()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|l| l.user_id == user && l.log_type == EventKind::Command)
+                    .map(|l| l.detail)
+                    .filter(|d| d.contains("\"command_ran\""))
+                    .collect();
+                if rows.len() >= at_least {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap_or_else(|_| panic!("fewer than {at_least} run rows"))
+    }
+
+    /// The `command_denied` row of `user`'s refused `line`, once it is
+    /// written.
+    async fn denied_row(server: &mut BastionServer, user: Uuid, line: &str) -> String {
+        let want = format!("\"line\":\"{line}\"");
+        let wait = async {
+            loop {
+                let rows: Vec<String> = denied_rows(server, user)
+                    .await
+                    .into_iter()
+                    .filter(|d| d.contains(&want))
+                    .collect();
+                if !rows.is_empty() {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let rows = tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap_or_else(|_| panic!("no denied row for {line:?}"));
+        assert_eq!(rows.len(), 1, "{line:?}: {rows:?}");
+        rows.into_iter().next().unwrap()
+    }
+
+    /// Every `command_denied` row of `user`, as they are now.
+    async fn denied_rows(server: &mut BastionServer, user: Uuid) -> Vec<String> {
+        server
+            .db_repository()
+            .list_logs()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|l| l.user_id == user && l.log_type == EventKind::Command)
+            .map(|l| l.detail)
+            .filter(|d| d.contains("\"command_denied\""))
+            .collect()
+    }
+
+    /// The exec strings the fake was asked for, in order.
+    fn execs(fake: &Target) -> Vec<String> {
+        fake.seen()
+            .into_iter()
+            .filter_map(|e| match e {
+                Ev::Exec(cmd) => Some(cmd),
+                _ => None,
+            })
+            .collect()
     }
 
     /// What the client has been shown, answering the cursor-position queries
@@ -839,6 +1109,12 @@ mod through_the_bastion {
                 .data(format!("{line}\r").as_bytes())
                 .await
                 .unwrap();
+        }
+
+        /// Ctrl-D on an empty line: what a shell reads as EOF.
+        async fn ctrl_d(&mut self) {
+            self.text.clear();
+            self.channel.data(&b"\x04"[..]).await.unwrap();
         }
 
         /// Type the line one key at a time, as a terminal sends them, then
@@ -1145,7 +1421,9 @@ mod through_the_bastion {
             .unwrap()
             .into_iter()
             .filter(|l| l.user_id == luka && l.log_type == EventKind::Command)
-            .filter(|l| l.detail.contains("\"command_ran\"") && l.detail.contains("\"line\":\"hang\""))
+            .filter(|l| {
+                l.detail.contains("\"command_ran\"") && l.detail.contains("\"line\":\"hang\"")
+            })
             .count();
         assert_eq!(count, 1);
     }
@@ -1175,7 +1453,12 @@ mod through_the_bastion {
         a.type_line("sig").await;
         a.until("killed by signal INT").await;
         let row = ran_row(&mut server, luka, "sig").await;
-        for want in ["\"status\":null", "\"signal\":\"INT\"", "\"refused\":false", "\"job\":1"] {
+        for want in [
+            "\"status\":null",
+            "\"signal\":\"INT\"",
+            "\"refused\":false",
+            "\"job\":1",
+        ] {
             assert!(row.contains(want), "{want:?} not in {row}");
         }
 
@@ -1243,10 +1526,7 @@ mod through_the_bastion {
         assert!(df.created_at > 0, "the row carries its time: {df:?}");
         // Both prompt levels share the scope: the binding's name, read at
         // `>`, is kept too.
-        assert!(
-            rows.iter().any(|r| r.command_line == target),
-            "{rows:?}"
-        );
+        assert!(rows.iter().any(|r| r.command_line == target), "{rows:?}");
         // The admin shell's history is another scope entirely.
         assert!(
             server
@@ -1791,5 +2071,437 @@ mod through_the_bastion {
             "the visit never started; screen:\n{}",
             screen.text
         );
+    }
+
+    /// The mode: every line then runs inside one become on the target, a
+    /// `cd` query included; `become` alone says who is at the prompt; a
+    /// command that does not name the user is refused here; `exit` is back
+    /// to the binding user, with no probe, in the directory the mode was
+    /// entered from.
+    #[tokio::test]
+    async fn a_become_mode_runs_every_line_as_the_user() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) =
+            target_with(&server, f, luka, BECOME_CONFIG, Some(BecomeMethod::Sudo)).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let p = |user: &str| format!("{user}@{target}\x1b[96m> ");
+        let f = |user: &str, code: u32| format!("{user}@{target} \x1b[91m[{code}]\x1b[96m> ");
+        a.until(&p("root")).await;
+
+        a.type_line("whoami").await;
+        a.until("root\r\n").await;
+        a.until(&p("root")).await;
+        a.type_line("cd /srv").await;
+        a.until(&p("root")).await;
+        a.type_line("df").await;
+        a.until("disk\r\n").await;
+        a.until(&p("root")).await;
+        a.type_line("become").await; // alone: who
+        a.until("root\r\n").await;
+        a.until(&p("root")).await;
+        a.type_line("become oper").await; // the probe, then the switch
+        a.until(&p("oper")).await;
+        a.type_line("become").await;
+        a.until("oper\r\n").await;
+        a.until(&p("oper")).await;
+        // The user at the prompt again: nothing happens, and no probe.
+        a.type_line("become oper").await;
+        a.until(&p("oper")).await;
+        a.type_line("whoami").await;
+        a.until("oper\r\n").await;
+        a.until(&p("oper")).await;
+        a.type_line("cd /var/log").await; // the wrapped cd query
+        a.until(&p("oper")).await;
+        // `df` names no user: at the binding prompt it runs as the binding
+        // user; in the mode it is refused here, and nothing reaches the target.
+        a.type_line("df").await;
+        a.until("df: runs as root").await;
+        a.until(&f("oper", 126)).await;
+        a.type_line("become nobody").await;
+        a.until("nobody: cannot become here; available: dev, oper, root")
+            .await;
+        a.until(&f("oper", 126)).await;
+        a.type_line("become 'oper; id'").await;
+        a.until("Usage: become [USER]").await;
+        a.until(&f("oper", 2)).await;
+        a.type_line("exit").await; // back: no probe, `/srv` as it was left
+        a.until(&p("root")).await;
+        a.type_line("pwd").await;
+        a.until("/srv\r\n").await;
+        a.until(&p("root")).await;
+        a.type_line("df").await;
+        a.until("disk\r\n").await;
+        a.until(&p("root")).await;
+        // The other way back is `become` naming the binding user: the same
+        // return, no probe.
+        a.type_line("become oper").await;
+        a.until(&p("oper")).await;
+        a.type_line("become root").await;
+        a.until(&p("root")).await;
+        a.type_line("pwd").await;
+        a.until("/srv\r\n").await;
+        a.until(&p("root")).await;
+        // Naming the user at the prompt does nothing.
+        a.type_line("become root").await;
+        a.until(&p("root")).await;
+
+        assert_eq!(
+            execs(&fake),
+            [
+                "pwd -P".to_owned(),
+                "cd -- '/home/u' || exit 125; /usr/bin/whoami".to_owned(),
+                "cd -- '/home/u' && cd -- '/srv' && pwd -P".to_owned(),
+                "cd -- '/srv' || exit 125; /usr/bin/df -h".to_owned(),
+                "sudo -n -u oper -- /bin/sh -c 'cd && pwd -P'".to_owned(),
+                "cd -- '/home/oper' || exit 125; sudo -n -u oper -- /bin/sh -c '/usr/bin/whoami'".to_owned(),
+                "sudo -n -u oper -- /bin/sh -c 'cd -- '\\''/home/oper'\\'' && cd -- '\\''/var/log'\\'' && pwd -P'".to_owned(),
+                "cd -- '/srv' || exit 125; /usr/bin/df -h".to_owned(),
+                "sudo -n -u oper -- /bin/sh -c 'cd && pwd -P'".to_owned(),
+            ]
+        );
+        // The row of a run in the mode keeps the binding's label and the
+        // line as typed, and names the become in its command.
+        let rows = run_rows(&mut server, luka, 4).await;
+        let whoami = rows
+            .iter()
+            .find(|r| r.contains("sudo -n -u oper -- /bin/sh -c '/usr/bin/whoami'"))
+            .unwrap();
+        assert!(
+            whoami.contains(&format!("\"target\":\"root@{target}(")),
+            "{whoami}"
+        );
+        assert!(whoami.contains("\"line\":\"whoami\""), "{whoami}");
+        assert!(
+            rows.iter().any(|r| r
+                .contains("\"command\":\"cd -- '/home/u' || exit 125; /usr/bin/whoami\"")),
+            "{rows:?}"
+        );
+        assert!(
+            denied_row(&mut server, luka, "df")
+                .await
+                .contains(r#""reason":"not_as_user""#)
+        );
+        assert!(
+            denied_row(&mut server, luka, "become nobody")
+                .await
+                .contains(r#""reason":"become_not_allowed""#)
+        );
+        assert!(
+            denied_row(&mut server, luka, "become 'oper; id'")
+                .await
+                .contains(r#""reason":"bad_usage""#)
+        );
+        // The switches and `exit` write no row.
+        assert_eq!(denied_rows(&mut server, luka).await.len(), 3);
+
+        a.type_line("exit").await;
+        a.until("> ").await;
+        a.type_line("exit").await;
+        a.until_closed().await;
+    }
+
+    /// Ctrl-D is `exit`: in a mode, back to the binding user — no probe,
+    /// the directory put back — and only out of the target at the binding
+    /// prompt, then out of the shell at `>`.
+    #[tokio::test]
+    async fn ctrl_d_in_a_become_mode_returns_to_the_binding_user() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) =
+            target_with(&server, f, luka, BECOME_CONFIG, Some(BecomeMethod::Sudo)).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let p = |user: &str| format!("{user}@{target}\x1b[96m> ");
+        a.until(&p("root")).await;
+        a.type_line("cd /srv").await;
+        a.until(&p("root")).await;
+        a.type_line("become oper").await; // the probe, then the switch
+        a.until(&p("oper")).await;
+
+        a.ctrl_d().await; // back, as `exit` is: no probe, `/srv` as it was left
+        a.until(&p("root")).await;
+        a.type_line("pwd").await;
+        a.until("/srv\r\n").await;
+        a.until(&p("root")).await;
+        a.type_line("whoami").await;
+        a.until("root\r\n").await;
+        a.until(&p("root")).await;
+
+        assert_eq!(
+            execs(&fake),
+            [
+                "pwd -P".to_owned(),
+                "cd -- '/home/u' && cd -- '/srv' && pwd -P".to_owned(),
+                "sudo -n -u oper -- /bin/sh -c 'cd && pwd -P'".to_owned(),
+                "cd -- '/srv' || exit 125; /usr/bin/whoami".to_owned(),
+            ]
+        );
+        assert!(denied_rows(&mut server, luka).await.is_empty());
+
+        // At the binding prompt, Ctrl-D leaves the target; at `>`, the shell.
+        // The wait is for the top prompt itself — its `> ` comes straight
+        // after the green, with no name before it — since a visit's prompt
+        // holds `> ` too, and a Ctrl-D sent before the next prompt reads is
+        // read into the same batch as the one before it, and dropped with it.
+        a.ctrl_d().await;
+        a.until(TOP_PROMPT).await;
+        a.ctrl_d().await;
+        a.until_closed().await;
+    }
+
+    /// A binding with the `su` method sends the `su` form: the probe and
+    /// every line. A user the target refuses leaves the mode as it was,
+    /// with the target's words, and writes no row.
+    #[tokio::test]
+    async fn a_su_binding_sends_the_su_form() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) =
+            target_with(&server, f, luka, BECOME_CONFIG, Some(BecomeMethod::Su)).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let p = |user: &str| format!("{user}@{target}\x1b[96m> ");
+        let f = |user: &str, code: u32| format!("{user}@{target} \x1b[91m[{code}]\x1b[96m> ");
+        a.until(&p("root")).await;
+
+        a.type_line("become oper").await;
+        a.until(&p("oper")).await;
+        a.type_line("whoami").await;
+        a.until("oper\r\n").await;
+        a.until(&p("oper")).await;
+        a.type_line("become dev").await; // the fake knows no home for dev
+        a.until("su: user dev does not exist").await;
+        a.until(&f("oper", 1)).await;
+        a.type_line("whoami").await; // still oper
+        a.until("oper\r\n").await;
+        a.until(&p("oper")).await;
+
+        let execs = execs(&fake);
+        for want in [
+            "su oper -c '/bin/sh -c '\\''cd && pwd -P'\\'''",
+            "cd -- '/home/oper' || exit 125; su oper -c '/bin/sh -c '\\''/usr/bin/whoami'\\'''",
+            "su dev -c '/bin/sh -c '\\''cd && pwd -P'\\'''",
+        ] {
+            assert!(execs.contains(&want.to_owned()), "{want:?}: {execs:?}");
+        }
+        assert!(
+            !denied_rows(&mut server, luka)
+                .await
+                .iter()
+                .any(|r| r.contains("\"line\":\"become dev\""))
+        );
+
+        a.type_line("exit").await;
+        a.until(&p("root")).await;
+        a.type_line("exit").await;
+        a.until("> ").await;
+        a.type_line("exit").await;
+        a.until_closed().await;
+    }
+
+    /// A binding with no become method: `become` is refused here, with a
+    /// row, and the target is not asked.
+    #[tokio::test]
+    async fn a_binding_without_a_method_refuses_become_and_the_target_is_not_asked() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) = target_with(&server, f, luka, BECOME_CONFIG, None).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let f = |user: &str, code: u32| format!("{user}@{target} \x1b[91m[{code}]\x1b[96m> ");
+        a.until(&format!("root@{target}\x1b[96m> ")).await;
+
+        a.type_line("become oper").await;
+        a.until("Become is not enabled here").await;
+        a.until(&f("root", 126)).await;
+        assert!(
+            denied_row(&mut server, luka, "become oper")
+                .await
+                .contains(r#""reason":"become_blocked""#)
+        );
+        assert_eq!(execs(&fake), ["pwd -P".to_owned()]);
+
+        a.type_line("exit").await;
+        a.until("> ").await;
+        a.type_line("exit").await;
+        a.until_closed().await;
+    }
+
+    /// No granted command names another user: `become` is refused here, with
+    /// a row, and the target is not asked.
+    #[tokio::test]
+    async fn a_user_no_command_names_is_refused_here() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) = target_with(&server, f, luka, CONFIG, Some(BecomeMethod::Sudo)).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let f = |user: &str, code: u32| format!("{user}@{target} \x1b[91m[{code}]\x1b[96m> ");
+        a.until(&format!("root@{target}\x1b[96m> ")).await;
+
+        a.type_line("become oper").await;
+        a.until("oper: cannot become here; no command names another user")
+            .await;
+        a.until(&f("root", 126)).await;
+        assert!(
+            denied_row(&mut server, luka, "become oper")
+                .await
+                .contains(r#""reason":"become_not_allowed""#)
+        );
+        assert_eq!(execs(&fake), ["pwd -P".to_owned()]);
+
+        a.type_line("exit").await;
+        a.until("> ").await;
+        a.type_line("exit").await;
+        a.until_closed().await;
+    }
+
+    /// A directory deleted while in the mode is the one `exit` returns to:
+    /// nothing is asked on the way back, and the next run finds it gone.
+    #[tokio::test]
+    async fn a_directory_deleted_while_become_tells_its_story_on_return() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) =
+            target_with(&server, f, luka, BECOME_CONFIG, Some(BecomeMethod::Sudo)).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let p = |user: &str| format!("{user}@{target}\x1b[96m> ");
+        let f = |user: &str, code: u32| format!("{user}@{target} \x1b[91m[{code}]\x1b[96m> ");
+        a.until(&p("root")).await;
+
+        a.type_line("cd /var/log/gone").await;
+        a.until(&p("root")).await;
+        a.type_line("become oper").await;
+        a.until(&p("oper")).await;
+        a.type_line("rmdir").await; // removes the directory the mode was entered from
+        a.until(&p("oper")).await;
+        a.type_line("exit").await; // back in it, no probe
+        a.until(&p("root")).await;
+        a.type_line("df").await;
+        a.until("no longer exists").await;
+        a.until(&f("root", 1)).await;
+
+        let execs = execs(&fake);
+        assert!(
+            execs.contains(&"cd -- '/var/log/gone' || exit 125; /usr/bin/df -h".to_owned()),
+            "{execs:?}"
+        );
+        // The vanished-directory check, asked unwrapped.
+        assert!(
+            execs.contains(&"cd -- '/var/log/gone' && pwd -P".to_owned()),
+            "{execs:?}"
+        );
+
+        a.type_line("exit").await;
+        a.until("> ").await;
+        a.type_line("exit").await;
+        a.until_closed().await;
+    }
+
+    /// `rjobs` lists a run in the mode under the user it runs as, and its
+    /// row's command names the become.
+    #[tokio::test]
+    async fn a_run_in_the_mode_is_listed_under_that_user() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, _fake) =
+            target_with(&server, f, luka, BECOME_CONFIG, Some(BecomeMethod::Sudo)).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let p = |user: &str| format!("{user}@{target}\x1b[96m> ");
+        a.until(&p("root")).await;
+        a.type_line("become oper").await;
+        a.until(&p("oper")).await;
+        a.type_line("hang").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut b = connect_shell(&mut server).await; // a second ssh, same user
+        b.until("> ").await;
+        b.type_line("rjobs").await; // at the top prompt
+        b.until("hang").await;
+        assert!(b.text.contains(&format!("oper@{target}")), "{}", b.text);
+
+        b.type_line("rkill 1").await;
+        a.until("Stopped").await; // session 1 is freed
+        assert!(
+            ran_row(&mut server, luka, "hang").await.contains(
+                "\"command\":\"cd -- '/home/oper' || exit 125; sudo -n -u oper -- /bin/sh -c '/bin/hang'\""
+            )
+        );
+
+        b.type_line("exit").await;
+        b.until_closed().await;
+        a.type_line("exit").await;
+        a.until(&p("root")).await;
+        a.type_line("exit").await;
+        a.until("> ").await;
+        a.type_line("exit").await;
+        a.until_closed().await;
     }
 }

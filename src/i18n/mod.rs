@@ -697,6 +697,32 @@ strings! {
     a_job,
     /// `{target}`, `{line}`, `{reason}`: an `r_*`.
     a_command_denied,
+    /// `{name}`, `{users}`
+    ls_not_as_user,
+    /// `{user}`, `{users}`
+    ls_become_not_available,
+    /// `{user}`
+    ls_become_none,
+    ls_become_blocked,
+    /// `{user}`
+    ls_become_failed,
+    ls_help_become,
+    /// `{users}`
+    ls_help_become_detail,
+    ls_become_none_detail,
+    /// `{user}`
+    ls_help_exit_back,
+    /// `{users}`
+    ls_runs_as,
+    r_not_as_user,
+    r_become_not_allowed,
+    r_become_blocked,
+    /// `{secret}`, `{target}`, `{method}`
+    a_become_method,
+    tab_options,
+    col_become_method,
+    become_method_block,
+    m_bind_first,
 }
 
 #[cfg(test)]

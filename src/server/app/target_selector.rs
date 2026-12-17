@@ -161,8 +161,7 @@ where
             .collect();
 
         // init prompt
-        let history =
-            super::history::history(&backend, user_id, HistoryScope::Selector).await;
+        let history = super::history::history(&backend, user_id, HistoryScope::Selector).await;
 
         let mut line_editor = Reedline::create(tty, SenderWriter::new(send_to_session.clone()))
             .with_quick_completions(true)
@@ -505,7 +504,14 @@ mod tests {
                 .await
                 .expect("binding")
                 .id;
-            policy(server, f.admin_id, user, binding, InternalUuids::get().act_login).await;
+            policy(
+                server,
+                f.admin_id,
+                user,
+                binding,
+                InternalUuids::get().act_login,
+            )
+            .await;
         }
     }
 

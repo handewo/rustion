@@ -31,4 +31,3 @@ pub enum AppError {
     #[error(transparent)]
     Admin(#[from] super::admin::error::AdminError),
 }
-

@@ -27,7 +27,7 @@ pub use error::{
     ConfigError, ExecError, LexError, RegistryError, Rejection, TemplateError, TemplateErrorKind,
 };
 pub use kind::Registry;
-pub use policy::{Approved, Policy, MAX_LINE_LEN};
+pub use policy::{Approved, MAX_LINE_LEN, Policy};
 pub use template::Template;
 
 /// The allowed argument shapes of one command.

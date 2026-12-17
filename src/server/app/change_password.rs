@@ -1,9 +1,9 @@
 use super::PtyParams;
 use crate::database::entity::user;
 use crate::database::models::User;
-use crate::server::app::error::AppError;
 use crate::fill;
 use crate::i18n::Strings;
+use crate::server::app::error::AppError;
 use crate::server::event_log::{Audit, EventKind};
 use bytes::Bytes;
 use crossterm::event::SenderWriter;

@@ -21,7 +21,7 @@
 //! fail an administrative action that already succeeded.
 
 use crate::database::Uuid;
-use crate::database::models::Dependents;
+use crate::database::models::{BecomeMethod, Dependents};
 use crate::i18n::Strings;
 use crate::server::app::limited_shell::DenyReason;
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,13 @@ pub(crate) enum Audit {
     SecretUnbound {
         secret: String,
         target: String,
+    },
+    /// The bind screen's Options pane changed a binding's become method;
+    /// `None` is become turned off, and stays on the row as `null`.
+    BecomeMethod {
+        secret: String,
+        target: String,
+        method: Option<BecomeMethod>,
     },
     MemberAdded {
         kind: MemberKind,
@@ -420,6 +427,16 @@ impl Audit {
                 tr.a_secret_unbound,
                 secret = plain(secret),
                 target = plain(target)
+            ),
+            Audit::BecomeMethod {
+                secret,
+                target,
+                method,
+            } => fill!(
+                tr.a_become_method,
+                secret = plain(secret),
+                target = plain(target),
+                method = method.map_or(tr.become_method_block, |m| m.as_str())
             ),
             Audit::MemberAdded {
                 kind,
@@ -1227,9 +1244,32 @@ mod tests {
     #[test]
     fn pipeline_refusals_are_stored_and_read_back() {
         for (reason, stored, shown) in [
-            (DenyReason::NotInPipeline, "not_in_pipeline", "not allowed in a pipeline"),
+            (
+                DenyReason::NotInPipeline,
+                "not_in_pipeline",
+                "not allowed in a pipeline",
+            ),
             (DenyReason::EmptyCommand, "empty_command", "empty command"),
-            (DenyReason::PtyNotFirst, "pty_not_first", "needs a terminal and must come first"),
+            (
+                DenyReason::PtyNotFirst,
+                "pty_not_first",
+                "needs a terminal and must come first",
+            ),
+            (
+                DenyReason::NotAsUser,
+                "not_as_user",
+                "does not run as the user at the prompt",
+            ),
+            (
+                DenyReason::BecomeNotAllowed,
+                "become_not_allowed",
+                "tried to become a user no command runs as",
+            ),
+            (
+                DenyReason::BecomeBlocked,
+                "become_blocked",
+                "become is not enabled on this target",
+            ),
         ] {
             let row = Audit::CommandDenied {
                 target: "root@web1(b1)".into(),
@@ -1243,6 +1283,36 @@ mod tests {
                 format!(r#"Refused "df | false" on root@web1(b1): {shown}"#)
             );
         }
+    }
+
+    /// The Options pane's write. `method` stays on the row when it is `None`:
+    /// turning become off is the point of that row.
+    #[test]
+    fn a_become_method_is_stored_and_read_back() {
+        let audit = Audit::BecomeMethod {
+            secret: "root(s1)".into(),
+            target: "web1(t1)".into(),
+            method: Some(BecomeMethod::Sudo),
+        };
+        let row = audit.encode();
+        assert!(row.contains(r#""event":"become_method""#), "{row}");
+        assert!(row.contains(r#""method":"sudo""#), "{row}");
+        assert_eq!(
+            en(&audit),
+            "Set the become method of root(s1) on web1(t1) to sudo"
+        );
+
+        let off = Audit::BecomeMethod {
+            secret: "root(s1)".into(),
+            target: "web1(t1)".into(),
+            method: None,
+        };
+        let row = off.encode();
+        assert!(row.contains(r#""method":null"#), "{row}");
+        assert_eq!(
+            en(&off),
+            "Set the become method of root(s1) on web1(t1) to block"
+        );
     }
 
     /// A long command line is cut like a long path, and the reason, an enum

@@ -28,8 +28,8 @@ impl Target {
         client_id: String,
         proxy: Option<Pin<Box<dyn Stream>>>,
     ) -> Result<ru_client::Handle<Self>, ServerError> {
-        let pub_key = PublicKey::from_openssh(&self.server_public_key)
-            .map_err(russh::keys::Error::from)?;
+        let pub_key =
+            PublicKey::from_openssh(&self.server_public_key).map_err(russh::keys::Error::from)?;
         let preferred = if let Ok(algo) = Algorithm::new(pub_key.algorithm().as_str()) {
             debug!(
                 "Preferred key: {} from target: {}({})",

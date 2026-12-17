@@ -1,6 +1,6 @@
+use super::RunningJobs;
 use super::casbin;
 use super::extend_policy::ExtendPolicyReq;
-use super::RunningJobs;
 use crate::database::DatabaseRepository;
 use crate::database::Uuid;
 use crate::database::common::{INTERNAL_ACTIONS, INTERNAL_OBJECTS, InternalUuids};
@@ -296,11 +296,10 @@ impl BastionServer {
             .decode(text)
             .map_err(|e| ServerError::Base64Decode { source: e })?;
         let (nonce, ciphertext) = encrypt_key.split_at(12);
-        let nonce = Nonce::<Aes256Gcm>::try_from(nonce).map_err(|e| {
-            ServerError::DecryptionFailed {
+        let nonce =
+            Nonce::<Aes256Gcm>::try_from(nonce).map_err(|e| ServerError::DecryptionFailed {
                 reason: e.to_string(),
-            }
-        })?;
+            })?;
 
         match self.secret_key.decrypt(&nonce, ciphertext) {
             Ok(plain) => Ok(String::from_utf8_lossy(&plain).to_string()),

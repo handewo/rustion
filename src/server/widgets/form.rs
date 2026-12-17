@@ -558,7 +558,10 @@ mod tests {
         let mut form = FormEditor::new(vec![FormField::text(|_| "Name", None)]);
         assert_eq!((form.help_text)(tr), [tr.help_form_edit, tr.help_form_nav]);
         form.handle_key_event(KeyCode::Enter, KeyModifiers::empty());
-        assert_eq!((form.help_text)(tr), [tr.help_text_edit, tr.help_text_edit_nav]);
+        assert_eq!(
+            (form.help_text)(tr),
+            [tr.help_text_edit, tr.help_text_edit_nav]
+        );
         form.handle_key_event(KeyCode::Esc, KeyModifiers::empty());
         assert_eq!((form.help_text)(tr), [tr.help_form_edit, tr.help_form_nav]);
     }

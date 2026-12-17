@@ -187,7 +187,13 @@ where
             tr,
         );
         if self.help_open {
-            render_help_popup(table_area, frame.buffer_mut(), INFO_TEXT(tr), self.theme, tr);
+            render_help_popup(
+                table_area,
+                frame.buffer_mut(),
+                INFO_TEXT(tr),
+                self.theme,
+                tr,
+            );
         }
         self.render_footer(frame, footer_area);
     }

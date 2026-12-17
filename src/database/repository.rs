@@ -22,10 +22,10 @@ use crate::database::entity::{
 };
 use crate::database::error::DatabaseError;
 use crate::database::models::{
-    CasbinName, CasbinRule, CasbinRuleGroup, CommandHistory, CommandSet, Dependents, EventLog,
-    GroupType, HistoryScope, NamePtype, ObjectGroup, PermissionPolicy, Ptype, RecordingView, Role,
-    Secret, SecretInfo, SessionRecording, Target, TargetInfo, TargetSecret, TargetSecretName, User,
-    UserWithRole,
+    BecomeMethod, CasbinName, CasbinRule, CasbinRuleGroup, CommandHistory, CommandSet, Dependents,
+    EventLog, GroupType, HistoryScope, NamePtype, ObjectGroup, PermissionPolicy, Ptype,
+    RecordingView, Role, Secret, SecretInfo, SessionRecording, Target, TargetInfo, TargetSecret,
+    TargetSecretName, User, UserWithRole,
 };
 use crate::database::{DatabaseRepository, redact_url};
 
@@ -185,7 +185,10 @@ impl DatabaseRepository for SeaOrmRepository {
             .collect())
     }
 
-    async fn list_users_with_role(&self, active_only: bool) -> Result<Vec<UserWithRole>, DatabaseError> {
+    async fn list_users_with_role(
+        &self,
+        active_only: bool,
+    ) -> Result<Vec<UserWithRole>, DatabaseError> {
         super::query::list_users_with_role(&self.db, active_only).await
     }
 
@@ -206,13 +209,20 @@ impl DatabaseRepository for SeaOrmRepository {
 
     // -------------------------------------------------------------- targets
 
-    async fn create_target(&self, mut target: target::ActiveModel) -> Result<Target, DatabaseError> {
+    async fn create_target(
+        &self,
+        mut target: target::ActiveModel,
+    ) -> Result<Target, DatabaseError> {
         target.updated_at = Set(Utc::now().timestamp_millis());
         let res = target.insert(&self.db).await?;
         Ok(res.into())
     }
 
-    async fn get_target_by_id(&self, id: Uuid, active_only: bool) -> Result<Option<Target>, DatabaseError> {
+    async fn get_target_by_id(
+        &self,
+        id: Uuid,
+        active_only: bool,
+    ) -> Result<Option<Target>, DatabaseError> {
         let mut q = target::Entity::find_by_id(id);
         if active_only {
             q = q.filter(target::Column::IsActive.eq(true));
@@ -220,7 +230,10 @@ impl DatabaseRepository for SeaOrmRepository {
         Ok(q.one(&self.db).await?.map(Target::from))
     }
 
-    async fn update_target(&self, mut target: target::ActiveModel) -> Result<Target, DatabaseError> {
+    async fn update_target(
+        &self,
+        mut target: target::ActiveModel,
+    ) -> Result<Target, DatabaseError> {
         target.updated_at = Set(Utc::now().timestamp_millis());
         let res = target::Entity::update(target).exec(&self.db).await?;
         Ok(res.into())
@@ -284,13 +297,19 @@ impl DatabaseRepository for SeaOrmRepository {
 
     // -------------------------------------------------------------- secrets
 
-    async fn create_secret(&self, mut secret: secret::ActiveModel) -> Result<Secret, DatabaseError> {
+    async fn create_secret(
+        &self,
+        mut secret: secret::ActiveModel,
+    ) -> Result<Secret, DatabaseError> {
         secret.updated_at = Set(Utc::now().timestamp_millis());
         let res = secret.insert(&self.db).await?;
         Ok(res.into())
     }
 
-    async fn update_secret(&self, mut secret: secret::ActiveModel) -> Result<Secret, DatabaseError> {
+    async fn update_secret(
+        &self,
+        mut secret: secret::ActiveModel,
+    ) -> Result<Secret, DatabaseError> {
         secret.updated_at = Set(Utc::now().timestamp_millis());
         let res = secret::Entity::update(secret).exec(&self.db).await?;
         Ok(res.into())
@@ -346,7 +365,10 @@ impl DatabaseRepository for SeaOrmRepository {
 
     // ------------------------------------------------------- target_secrets
 
-    async fn list_target_secrets(&self, active_only: bool) -> Result<Vec<TargetSecret>, DatabaseError> {
+    async fn list_target_secrets(
+        &self,
+        active_only: bool,
+    ) -> Result<Vec<TargetSecret>, DatabaseError> {
         let mut q = target_secret::Entity::find();
         if active_only {
             q = q.filter(target_secret::Column::IsActive.eq(true));
@@ -437,6 +459,32 @@ impl DatabaseRepository for SeaOrmRepository {
         Ok(())
     }
 
+    async fn set_become_method(
+        &self,
+        target_id: Uuid,
+        secret_id: Uuid,
+        method: Option<BecomeMethod>,
+        updated_by: Uuid,
+    ) -> Result<Option<TargetSecret>, DatabaseError> {
+        // Active or not: the unique index makes the pair the row, and the
+        // method belongs to the binding rather than to its current state.
+        let Some(m) = target_secret::Entity::find_by_target_secret((target_id, secret_id))
+            .one(&self.db)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let row = self
+            .update_target_secret(target_secret::ActiveModel {
+                id: Unchanged(m.id),
+                become_method: Set(method),
+                updated_by: Set(updated_by),
+                ..Default::default()
+            })
+            .await?;
+        Ok(Some(row))
+    }
+
     async fn create_target_secrets_batch(
         &self,
         target_secrets: Vec<TargetSecret>,
@@ -468,7 +516,10 @@ impl DatabaseRepository for SeaOrmRepository {
             .collect())
     }
 
-    async fn list_casbin_rules_by_ptype(&self, ptype: Ptype) -> Result<Vec<CasbinRule>, DatabaseError> {
+    async fn list_casbin_rules_by_ptype(
+        &self,
+        ptype: Ptype,
+    ) -> Result<Vec<CasbinRule>, DatabaseError> {
         Ok(casbin_rule::Entity::find()
             .filter(casbin_rule::Column::Ptype.eq(ptype))
             .all(&self.db)
@@ -534,7 +585,10 @@ impl DatabaseRepository for SeaOrmRepository {
         Ok(deleted)
     }
 
-    async fn create_casbin_rules_batch(&self, rules: Vec<CasbinRule>) -> Result<u64, DatabaseError> {
+    async fn create_casbin_rules_batch(
+        &self,
+        rules: Vec<CasbinRule>,
+    ) -> Result<u64, DatabaseError> {
         if rules.is_empty() {
             return Ok(0);
         }
@@ -609,7 +663,10 @@ impl DatabaseRepository for SeaOrmRepository {
         Ok(deleted.then_some(removed))
     }
 
-    async fn get_casbin_name_by_name(&self, name: &str) -> Result<Option<CasbinName>, DatabaseError> {
+    async fn get_casbin_name_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<CasbinName>, DatabaseError> {
         Ok(casbin_name::Entity::find_by_name(name)
             .one(&self.db)
             .await?
@@ -664,7 +721,10 @@ impl DatabaseRepository for SeaOrmRepository {
             .collect())
     }
 
-    async fn create_casbin_names_batch(&self, names: Vec<CasbinName>) -> Result<u64, DatabaseError> {
+    async fn create_casbin_names_batch(
+        &self,
+        names: Vec<CasbinName>,
+    ) -> Result<u64, DatabaseError> {
         if names.is_empty() {
             return Ok(0);
         }
@@ -775,7 +835,9 @@ impl DatabaseRepository for SeaOrmRepository {
         if matches!(entry.created_at, NotSet) {
             entry.created_at = Set(Utc::now().timestamp_millis());
         }
-        command_history::Entity::insert(entry).exec(&self.db).await?;
+        command_history::Entity::insert(entry)
+            .exec(&self.db)
+            .await?;
         Ok(())
     }
 
@@ -852,11 +914,7 @@ impl DatabaseRepository for SeaOrmRepository {
         Ok(())
     }
 
-    async fn clear_history(
-        &self,
-        user_id: Uuid,
-        scope: HistoryScope,
-    ) -> Result<(), DatabaseError> {
+    async fn clear_history(&self, user_id: Uuid, scope: HistoryScope) -> Result<(), DatabaseError> {
         command_history::Entity::delete_many()
             .filter(command_history::Column::UserId.eq(user_id))
             .filter(command_history::Column::Scope.eq(scope))
@@ -969,7 +1027,10 @@ impl DatabaseRepository for SeaOrmRepository {
         super::query::get_secret_by_target_secret_id(&self.db, id, active_only).await
     }
 
-    async fn list_secrets_by_target_id(&self, target_id: Uuid) -> Result<Vec<SecretInfo>, DatabaseError> {
+    async fn list_secrets_by_target_id(
+        &self,
+        target_id: Uuid,
+    ) -> Result<Vec<SecretInfo>, DatabaseError> {
         super::query::list_secrets_for_target(&self.db, target_id).await
     }
 
@@ -1069,7 +1130,10 @@ fn count_dependents(bindings: &[Uuid], rules: &[casbin_rule::Model]) -> Dependen
 /// Delete what cannot outlive `id`, before `id` itself goes, in the caller's
 /// transaction. The foreign key would cascade the bindings on its own but not
 /// the rules, so the rules are found while the bindings can still be.
-async fn delete_dependents<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<Dependents, DatabaseError> {
+async fn delete_dependents<C: ConnectionTrait>(
+    db: &C,
+    id: Uuid,
+) -> Result<Dependents, DatabaseError> {
     let (bindings, rules) = find_dependents(db, id).await?;
     let removed = count_dependents(&bindings, &rules);
     if !rules.is_empty() {

@@ -431,7 +431,6 @@ impl Widget for &SingleLineText {
 pub enum Message {
     #[allow(dead_code)]
     Info(Vec<String>),
-    #[allow(dead_code)]
     Warning(Vec<String>),
     Error(Vec<String>),
     Success(Vec<String>),
@@ -846,8 +845,8 @@ impl<'a> Hint<'a> {
 fn concise_key(key: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     for (i, part) in key.split('/').filter(|p| !p.is_empty()).enumerate() {
-        let alias = i > 0
-            && (part.starts_with("Ctrl+") || part.chars().all(|c| c.is_ascii_lowercase()));
+        let alias =
+            i > 0 && (part.starts_with("Ctrl+") || part.chars().all(|c| c.is_ascii_lowercase()));
         if !alias && kept.len() < 2 {
             kept.push(part);
         }
@@ -977,12 +976,7 @@ fn hint_line<'a>(help: &'a str, theme: &Theme) -> Vec<Span<'a>> {
 /// that would crowd out the end entry is dropped, and so is every one
 /// after it — the popup shows the rest. Each key is cut to its primary
 /// keys, again because the popup spells out every alias.
-fn packed_help_line<'a>(
-    lines: [&'a str; 2],
-    width: u16,
-    theme: &Theme,
-    tr: &Strings,
-) -> Line<'a> {
+fn packed_help_line<'a>(lines: [&'a str; 2], width: u16, theme: &Theme, tr: &Strings) -> Line<'a> {
     let end = Hint::Key("?", tr.footer_help);
     let end_width = HintGrid::column_width(end.widths());
     let mut spans: Vec<Span<'a>> = Vec::new();
@@ -1369,7 +1363,13 @@ mod tests {
                 theme,
                 EN,
             );
-            render_footer(footer, &mut buf, ["(q) quit | help", "(Read-only)"], theme, EN);
+            render_footer(
+                footer,
+                &mut buf,
+                ["(q) quit | help", "(Read-only)"],
+                theme,
+                EN,
+            );
             render_help_popup(
                 table,
                 &mut buf,
@@ -1399,7 +1399,13 @@ mod tests {
     fn the_footer_names_the_theme() {
         let area = Rect::new(0, 0, 40, 4);
         let mut buf = Buffer::empty(area);
-        render_footer(area, &mut buf, ["", ""], Theme::of(ThemeName::OledWhite), EN);
+        render_footer(
+            area,
+            &mut buf,
+            ["", ""],
+            Theme::of(ThemeName::OledWhite),
+            EN,
+        );
         assert!(text(&buf).contains(" theme  oled-white "), "{}", text(&buf));
     }
 
@@ -1409,7 +1415,10 @@ mod tests {
     #[test]
     fn the_footer_fills_with_hints_and_ends_with_help() {
         let theme = &theme::NORD;
-        for (width, shown) in [(120u16, &["add", "grant role", "move around"][..]), (60, &["add"][..])] {
+        for (width, shown) in [
+            (120u16, &["add", "grant role", "move around"][..]),
+            (60, &["add"][..]),
+        ] {
             let area = Rect::new(0, 0, width, common::FOOTER_ROWS);
             let mut buf = Buffer::empty(area);
             render_footer(area, &mut buf, MANAGE_HELP, theme, EN);
@@ -1444,7 +1453,10 @@ mod tests {
         let mut buf = Buffer::empty(area);
         render_footer(area, &mut buf, MANAGE_HELP, theme, EN);
         let (x, y) = find(&buf, "?");
-        assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (theme.bar_fg, theme.bar_bg));
+        assert_eq!(
+            (buf[(x, y)].fg, buf[(x, y)].bg),
+            (theme.bar_fg, theme.bar_bg)
+        );
         let (x, y) = find(&buf, "help");
         assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (theme.muted, theme.bg));
     }
@@ -1485,7 +1497,11 @@ mod tests {
         let mut buf = Buffer::empty(area);
         render_footer(area, &mut buf, lines, &theme::NORD, EN);
         let row = &rows(&buf)[1];
-        for shown in [" q/Esc  quit", " PgUp/PgDn  page up/down", " ↑↓←→  move around"] {
+        for shown in [
+            " q/Esc  quit",
+            " PgUp/PgDn  page up/down",
+            " ↑↓←→  move around",
+        ] {
             assert!(row.contains(shown), "{shown} missing: {row}");
         }
         assert!(!row.contains("Ctrl"), "{row}");
@@ -1531,7 +1547,14 @@ mod tests {
         let mut buf = Buffer::empty(area);
         render_help_popup(area, &mut buf, MANAGE_HELP, &theme::NORD, EN);
         find(&buf, "Help");
-        for what in ["add", "edit", "delete", "grant role", "move around", "zoom in/out"] {
+        for what in [
+            "add",
+            "edit",
+            "delete",
+            "grant role",
+            "move around",
+            "zoom in/out",
+        ] {
             find(&buf, what);
         }
         assert!(!text(&buf).contains('…'));
@@ -1543,7 +1566,14 @@ mod tests {
         let area = Rect::new(0, 0, common::MIN_WINDOW_COL, 20);
         let mut buf = Buffer::empty(area);
         render_help_popup(area, &mut buf, MANAGE_HELP, &theme::NORD, EN);
-        for what in ["add", "edit", "delete", "grant role", "move around", "zoom in/out"] {
+        for what in [
+            "add",
+            "edit",
+            "delete",
+            "grant role",
+            "move around",
+            "zoom in/out",
+        ] {
             find(&buf, what);
         }
     }
@@ -1555,7 +1585,10 @@ mod tests {
         let mut buf = Buffer::empty(area);
         render_help_popup(area, &mut buf, MANAGE_HELP, &theme::NORD, EN);
         let (x, _) = find(&buf, "Help");
-        assert!(x >= (200 - common::MAX_HELP_POPUP_COL) / 2, "outside the cap");
+        assert!(
+            x >= (200 - common::MAX_HELP_POPUP_COL) / 2,
+            "outside the cap"
+        );
     }
 
     /// Esc, `?` and `q` all close an open help popup; nothing else does.
@@ -1576,10 +1609,17 @@ mod tests {
         let mut buf = Buffer::empty(area);
         render_help_popup(area, &mut buf, MANAGE_HELP, theme, EN);
         let (x, y) = find(&buf, "Esc");
-        assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (theme.bar_fg, theme.bar_bg));
+        assert_eq!(
+            (buf[(x, y)].fg, buf[(x, y)].bg),
+            (theme.bar_fg, theme.bar_bg)
+        );
         let (x, y) = find(&buf, "quit");
         assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (theme.muted, theme.bg));
-        assert!(!text(&buf).contains('('), "brackets left in: {}", text(&buf));
+        assert!(
+            !text(&buf).contains('('),
+            "brackets left in: {}",
+            text(&buf)
+        );
     }
 
     #[test]

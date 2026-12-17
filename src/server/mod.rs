@@ -137,7 +137,8 @@ pub(super) trait HandlerBackend: Send + Clone {
     /// The interface language of a session whose client sent no locale.
     fn language(&self) -> crate::i18n::Lang;
 
-    fn set_password(&self, user: &mut user::ActiveModel, password: &str) -> Result<(), ServerError>;
+    fn set_password(&self, user: &mut user::ActiveModel, password: &str)
+    -> Result<(), ServerError>;
     /// Reload the role graphs and policies `enforce` answers from. Every
     /// write to `casbin_rule`, deletes that take rules along included, must
     /// be followed by this, or the change does not apply.

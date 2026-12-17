@@ -51,6 +51,10 @@ struct CommandConfig {
     /// May feed another command: may stand anywhere but last in a pipeline.
     #[serde(default)]
     pipeout: bool,
+    /// The users the command may run as through `become`; empty means the
+    /// binding user only. (`become` is a Rust keyword, hence the rename.)
+    #[serde(default, rename = "become")]
+    becomes: Vec<String>,
 }
 
 /// Names the limited shell answers itself. A command set cannot define them.
@@ -71,6 +75,8 @@ struct Entry {
     stdin: bool,
     pipein: bool,
     pipeout: bool,
+    /// The users the command may run as; empty means the binding user only.
+    becomes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +157,9 @@ pub struct Approved {
     pub pipein: bool,
     /// May feed another command: may stand anywhere but last in a pipeline.
     pub pipeout: bool,
+    /// The users the command may run as through `become`; empty means the
+    /// binding user only.
+    pub becomes: Vec<String>,
 }
 
 /// What `help ALIAS` shows: nothing of `exec` or of hidden text.
@@ -170,6 +179,17 @@ fn is_valid_alias(alias: &str) -> bool {
         && alias
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+}
+
+/// A `become` user is typed at a prompt and handed to `su` or `sudo` as one
+/// word: 1 to 32 of `[A-Za-z0-9._-]`, never starting with `-`, which would
+/// read as an option to either.
+pub(crate) fn is_valid_user(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 impl Policy {
@@ -196,6 +216,12 @@ impl Policy {
             if c.pty && (c.pipein || c.pipeout) {
                 return Err(ConfigError::PtyWithPipe(c.alias));
             }
+            if let Some(user) = c.becomes.iter().find(|u| !is_valid_user(u)) {
+                return Err(ConfigError::InvalidBecome {
+                    alias: c.alias.clone(),
+                    user: user.clone(),
+                });
+            }
             let command = Command::new(&c.args_list, &c.options, &registry).map_err(|source| {
                 ConfigError::Template {
                     alias: c.alias.clone(),
@@ -215,6 +241,7 @@ impl Policy {
                 stdin: c.stdin,
                 pipein: c.pipein,
                 pipeout: c.pipeout,
+                becomes: c.becomes,
             };
             if commands.insert(c.alias.clone(), entry).is_some() {
                 return Err(ConfigError::DuplicateAlias(c.alias));
@@ -235,6 +262,14 @@ impl Policy {
     /// `alias`'s one-line description, empty when it has none.
     pub fn description(&self, alias: &str) -> Option<&str> {
         self.commands.get(alias).map(|e| e.description.as_str())
+    }
+
+    /// The users `alias` may run as through `become`; empty for a command
+    /// that runs as the binding user only, and for an unknown alias.
+    pub fn becomes(&self, alias: &str) -> &[String] {
+        self.commands
+            .get(alias)
+            .map_or(&[], |e| e.becomes.as_slice())
     }
 
     pub fn help(&self, alias: &str) -> Option<Help> {
@@ -282,6 +317,7 @@ impl Policy {
             stdin: entry.stdin,
             pipein: entry.pipein,
             pipeout: entry.pipeout,
+            becomes: entry.becomes.clone(),
         })
     }
 }
@@ -419,6 +455,41 @@ mod tests {
     }
 
     #[test]
+    fn become_reaches_the_approved_command() {
+        let policy = load(
+            json!({"commands":[{"alias":"share","exec":"/usr/bin/create_share_dir","become":["oper","dev"]}]}),
+        );
+        let approved = policy.check("share", "share tmp dev").unwrap();
+        assert_eq!(approved.becomes, ["oper", "dev"]);
+        let plain = one(json!({"alias":"df","exec":"/usr/bin/df -h"}));
+        assert!(plain.check("df", "df").unwrap().becomes.is_empty());
+        assert!(plain.becomes("df").is_empty());
+        assert_eq!(policy.becomes("share"), ["oper", "dev"]);
+        assert!(policy.becomes("nope").is_empty());
+    }
+
+    #[test]
+    fn invalid_become_users_are_refused() {
+        // A user name is one plain word, as an alias is, and never an option.
+        for user in ["", "-oper", "op er", "op$er", &"a".repeat(33)] {
+            let err = load_err(
+                json!({"commands":[{"alias":"share","exec":"/bin/true","become":["oper", user]}]}),
+            );
+            assert!(
+                matches!(&err, ConfigError::InvalidBecome { alias, user: u } if alias == "share" && u == user),
+                "{user:?}: {err:?}"
+            );
+        }
+        assert_eq!(
+            load_err(json!({"commands":[{"alias":"share","exec":"/bin/true","become":["-oper"]}]}))
+                .to_string(),
+            "command `share`: invalid become user `-oper`"
+        );
+        let ok = one(json!({"alias":"share","exec":"/bin/true","become":["oper"]}));
+        assert_eq!(ok.becomes("share"), ["oper"]);
+    }
+
+    #[test]
     fn config_errors_are_classified() {
         assert!(matches!(
             load_err(json!({ "commands": 1 })),
@@ -449,6 +520,10 @@ mod tests {
             load_err(json!({ "commands": [], "cd": ["("] })),
             ConfigError::CdRegex(_)
         ));
+        assert!(matches!(
+            load_err(json!({ "commands": [{ "exec": "x", "alias": "df", "become": ["-x"] }] })),
+            ConfigError::InvalidBecome { alias, user } if alias == "df" && user == "-x"
+        ));
     }
 
     #[test]
@@ -459,6 +534,7 @@ mod tests {
             json!({ "commands": [{ "exec": "x", "alias": "a", "argslist": ["-h"] }] }),
             json!({ "commands": [], "cmd": [] }),
             json!({ "commands": [], "types": { "path": {} } }),
+            json!({ "commands": [{ "exec": "x", "alias": "df", "becomes": ["oper"] }] }),
         ] {
             assert!(
                 matches!(load_err(config.clone()), ConfigError::Json(_)),

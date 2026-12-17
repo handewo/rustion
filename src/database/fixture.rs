@@ -449,6 +449,7 @@ pub fn build() -> (Fixture, Data) {
                 updated_by: admin_id,
                 // Stamped by the single-row create; kept as-is by the batch.
                 updated_at: 0,
+                become_method: None,
             };
             binding_ids.insert((host, secret), ts.id);
             target_secrets.push(ts);

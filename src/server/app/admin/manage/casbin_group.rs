@@ -672,18 +672,24 @@ mod tests {
         let tr = Lang::En.strings();
         assert_eq!((HELP_TEXT)(tr), [tr.help_group, tr.help_group_nav]);
         assert!(
-            tr.help_group_nav.starts_with("(Tab/Shift Tab) next/previous tab"),
+            tr.help_group_nav
+                .starts_with("(Tab/Shift Tab) next/previous tab"),
             "{}",
             tr.help_group_nav
         );
-        assert!(!tr.help_group_nav.contains("close"), "{}", tr.help_group_nav);
+        assert!(
+            !tr.help_group_nav.contains("close"),
+            "{}",
+            tr.help_group_nav
+        );
         assert!(
             tr.help_group.contains("(q/Esc/Ctrl+c) quit"),
             "{}",
             tr.help_group
         );
         assert!(
-            tr.help_group_nav.contains("(PgUp/PgDn/Ctrl+b/f) page up/down"),
+            tr.help_group_nav
+                .contains("(PgUp/PgDn/Ctrl+b/f) page up/down"),
             "{}",
             tr.help_group_nav
         );

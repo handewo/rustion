@@ -34,8 +34,9 @@ use crate::database::entity::{
 };
 use crate::database::error::DatabaseError;
 use crate::database::models::{
-    CasbinName, CasbinRule, CasbinRuleGroup, ObjectGroup, PermissionPolicy, RecordingStatus,
-    RecordingView, Role, Secret, SecretInfo, Target, TargetSecretName, UserWithRole,
+    BecomeMethod, CasbinName, CasbinRule, CasbinRuleGroup, ObjectGroup, PermissionPolicy,
+    RecordingStatus, RecordingView, Role, Secret, SecretInfo, Target, TargetSecretName,
+    UserWithRole,
 };
 
 // ---------------------------------------------------------------- label parts
@@ -265,6 +266,7 @@ pub(super) async fn get_secret_by_target_secret_id(
 ///
 /// `is_bound` was `CASE WHEN ts.is_active IS NULL THEN 0 ELSE ts.is_active END`
 /// over a `LEFT JOIN`: false when unbound, otherwise the binding's active flag.
+/// `become_method` is the active binding's method, `NULL` when unbound.
 pub(super) async fn list_secrets_for_target(
     db: &DatabaseConnection,
     target_id: Uuid,
@@ -277,6 +279,10 @@ pub(super) async fn list_secrets_for_target(
         .column_as(
             Expr::col((target_secret::Entity, target_secret::Column::Id)).is_not_null(),
             "is_bound",
+        )
+        .column_as(
+            Expr::col((target_secret::Entity, target_secret::Column::BecomeMethod)),
+            "become_method",
         )
         .join(
             JoinType::LeftJoin,
@@ -534,6 +540,7 @@ pub(super) async fn list_targets_by_ids(
                 target_name: r.target_name.clone(),
                 secret_id: r.secret_id,
                 secret_user: r.secret_user.clone(),
+                become_method: r.become_method,
             })
         })
         .collect())
@@ -546,6 +553,7 @@ struct TargetSecretRow {
     target_name: String,
     secret_id: Uuid,
     secret_user: String,
+    become_method: Option<BecomeMethod>,
 }
 
 /// Resolve `target_secret` ids to their target/secret details in one query.
@@ -561,6 +569,7 @@ async fn target_secret_rows(
         .column_as(target::Column::Name, "target_name")
         .column_as(secret::Column::Id, "secret_id")
         .column_as(secret::Column::User, "secret_user")
+        .column_as(target_secret::Column::BecomeMethod, "become_method")
         .join(JoinType::InnerJoin, target_secret::Relation::Target.def())
         .join(JoinType::InnerJoin, target_secret::Relation::Secret.def())
         .filter(target_secret::Column::Id.is_in(ids.iter().copied()));

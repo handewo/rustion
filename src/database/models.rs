@@ -21,5 +21,5 @@ pub use event_log::EventLog;
 /// tests and the player's table reach it through here.
 pub(crate) use session_recording::{RecordingStatus, RecordingView, SessionRecording};
 pub(crate) use target::{Target, TargetInfo};
-pub(crate) use target_secret::{Secret, SecretInfo, TargetSecret, TargetSecretName};
+pub(crate) use target_secret::{BecomeMethod, Secret, SecretInfo, TargetSecret, TargetSecretName};
 pub(crate) use user::{User, UserWithRole};

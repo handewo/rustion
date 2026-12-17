@@ -23,7 +23,9 @@ pub(crate) use run::{CommandInput, ShellInput, Terminal};
 use super::PtyParams;
 use super::recording::{Recording, SharedRecording, no_recording};
 use crate::database::Uuid;
-use crate::database::models::{HistoryScope, Target, TargetSecretName, session_recording};
+use crate::database::models::{
+    BecomeMethod, HistoryScope, Target, TargetSecretName, session_recording,
+};
 use crate::fill;
 use crate::i18n::Strings;
 use crate::server::app::error::AppError;
@@ -33,7 +35,8 @@ use crate::server::extend_policy::{ExtendPolicyReq, RequestKind};
 use crate::server::{CompiledCommandSet, HandlerBackend};
 use bytes::Bytes;
 use commands::{
-    Cd, Commands, EXIT_FAILURE, EXIT_NOT_FOUND, Line, expand_tilde, job_builtin, sh_quote,
+    Cd, Commands, EXIT_FAILURE, EXIT_NOT_ALLOWED, EXIT_NOT_FOUND, Line, PWD_GONE, exec_string,
+    expand_tilde, in_become, job_builtin, sh_quote,
 };
 use crossterm::event::SenderWriter;
 use log::{debug, warn};
@@ -49,15 +52,6 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub(crate) use commands::DenyReason;
-
-/// The exit code a run reports when it could not enter its working
-/// directory: its exec is `cd -- '<pwd>' || exit 125; <line>`. A directory
-/// deleted or unmounted under the visit would otherwise fail every line
-/// after it with the target's bare `cd:` error, so on this code the shell
-/// asks the target whether the directory is still there and, when it is
-/// gone, says so. A command that itself exits 125 keeps its own code,
-/// which the check tells apart.
-const PWD_GONE: u32 = 125;
 
 /// Start the shell on `channel`. Returns once it runs; it reports the
 /// shell's exit code to the client — 0 when the user leaves, 1 when it
@@ -146,8 +140,7 @@ where
 
     let (tty, _) = tty.split();
     tokio::spawn(async move {
-        let history =
-            super::history::history(&backend, user_id, HistoryScope::Limited).await;
+        let history = super::history::history(&backend, user_id, HistoryScope::Limited).await;
         let mut keybindings = default_emacs_keybindings();
         add_menu_keybindings(&mut keybindings);
         let editor = Reedline::create(tty, SenderWriter::new(send_to_session.clone()))
@@ -257,6 +250,28 @@ struct Visit {
     oldpwd: String,
     /// The exit code of the last command, kept for the prompt.
     last_status: u32,
+    /// The user every line runs as, in a mode; `None` at the binding
+    /// prompt.
+    as_user: Option<String>,
+    /// The binding user's home, where the visit started: `home` is it again
+    /// once a mode is left.
+    binding_home: String,
+    /// The directory the client was in when the mode was entered, put back
+    /// on the way out.
+    saved_pwd: Option<String>,
+}
+
+impl Visit {
+    /// Who the next line runs as: the become user in a mode, the binding
+    /// user at the plain prompt.
+    fn user(&self) -> &str {
+        self.as_user.as_deref().unwrap_or(&self.binding.secret_user)
+    }
+
+    /// The binding's become method; `None` when `become` is blocked here.
+    fn method(&self) -> Option<BecomeMethod> {
+        self.binding.become_method
+    }
 }
 
 enum Next {
@@ -286,15 +301,7 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             .jobs()
             .list(self.user_id)
             .iter()
-            .map(|j| {
-                format!(
-                    "[{}]  {}  {}  {}",
-                    j.number,
-                    j.age(),
-                    j.target,
-                    j.line
-                )
-            })
+            .map(|j| format!("[{}]  {}  {}  {}", j.number, j.age(), j.target, j.line))
             .collect()
     }
 
@@ -428,7 +435,7 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             &session_recording::compose_label(&binding.secret_user, &binding.target_name),
             binding.id,
         );
-        let commands = Commands::new(self.sets(binding.id).await?);
+        let commands = Commands::new(self.sets(binding.id).await?, &binding.secret_user);
         if commands.is_empty() {
             return self
                 .say(&fill!(tr.ls_no_commands, target = binding.target_name))
@@ -453,6 +460,9 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             pwd: String::new(),
             oldpwd: String::new(),
             last_status: 0,
+            as_user: None,
+            binding_home: String::new(),
+            saved_pwd: None,
         };
         let home = match self.query(&mut visit, "pwd -P").await {
             Ok(Answer::Path(home)) => home,
@@ -473,6 +483,7 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
         };
         visit.home = home.clone();
         visit.pwd = home.clone();
+        visit.binding_home = home.clone();
         visit.oldpwd = home;
         warn_duplicates(self.handler_id, &visit.label, &commands);
         self.log
@@ -497,29 +508,38 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
         loop {
             // The prompt carries the last command's exit code when it
             // failed, until the next command runs. The `> ` is the mode
-            // indicator, painted after the text in its own colour.
+            // indicator, painted after the text in its own colour. The user
+            // named is the one the next line runs as.
             let prompt = if visit.last_status == 0 {
-                format!(
-                    "{}@{}",
-                    visit.binding.secret_user, visit.binding.target_name
-                )
+                format!("{}@{}", visit.user(), visit.binding.target_name)
             } else {
                 // The code in light red; the indicator's colour, painted
                 // after the text, takes over on its own.
                 format!(
                     "{}@{} \x1b[91m[{}]",
-                    visit.binding.secret_user, visit.binding.target_name, visit.last_status
+                    visit.user(),
+                    visit.binding.target_name,
+                    visit.last_status
                 )
             };
             let Some(line) = editor.read_line(prompt, commands.completions()).await else {
+                // Ctrl-D is `exit`: in a mode, back to the binding user;
+                // at the binding prompt, out of the target.
+                if visit.as_user.is_some() {
+                    self.unbecome(visit);
+                    continue;
+                }
                 return Ok(());
             };
-            commands = Commands::new(self.sets(visit.binding.id).await?);
+            commands = Commands::new(
+                self.sets(visit.binding.id).await?,
+                &visit.binding.secret_user,
+            );
             if commands.is_empty() {
                 return self.say(self.tr.ls_revoked).await;
             }
             let line = line.trim();
-            match commands.parse(line, &visit.pwd) {
+            match commands.parse(line, &visit.pwd, visit.as_user.as_deref()) {
                 Ok(parsed) => {
                     // An empty line keeps the last code, as a shell keeps
                     // `$?`; every other line starts clean, and what fails
@@ -556,7 +576,15 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
         let tr = self.tr;
         match parsed {
             Line::Empty => {}
-            Line::Exit => return Ok(Next::Leave),
+            // In a mode, back to the binding user; at the binding prompt,
+            // out of the target.
+            Line::Exit => {
+                if visit.as_user.is_some() {
+                    self.unbecome(visit);
+                } else {
+                    return Ok(Next::Leave);
+                }
+            }
             Line::Pwd => self.say(&visit.pwd).await?,
             // `rjobs`: the user's commands running in any session. An
             // empty table says nothing, as fish's `jobs` does.
@@ -572,7 +600,19 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                     self.say(&fill!(tr.ls_no_such_job, number = number)).await?
                 }
             }
-            Line::Help(None) => self.say_lines(&commands.help(tr)).await?,
+            Line::Help(None) => {
+                // What `exit` does follows the mode.
+                let exit_row = if visit.as_user.is_some() {
+                    fill!(tr.ls_help_exit_back, user = visit.binding.secret_user)
+                } else {
+                    tr.ls_help_exit.to_owned()
+                };
+                self.say_lines(&commands.help(tr, &exit_row)).await?
+            }
+            Line::Help(Some(alias)) if alias == "become" => {
+                self.say_lines(&commands.become_help(tr, visit.method()))
+                    .await?
+            }
             Line::Help(Some(alias)) => match commands.help_for(&alias, tr) {
                 Some(lines) => self.say_lines(&lines).await?,
                 None => {
@@ -581,18 +621,18 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                         .await?
                 }
             },
+            Line::Become(user) => self.become_user(visit, commands, line, user).await?,
             Line::Cd(cd) => self.cd(visit, commands, line, cd).await?,
             Line::Run(run) => {
                 // One command or a chain: one exec, the commands joined by
-                // the operators as typed.
-                let command_line = run.command_line();
-                // The `|| exit 125` makes a working directory that no
-                // longer exists tell its own story, instead of failing the
-                // command with a bare 1.
-                let command = format!(
-                    "cd -- {} || exit {PWD_GONE}; {}",
-                    sh_quote(&visit.pwd),
-                    command_line
+                // the operators as typed. The `|| exit 125` makes a working
+                // directory that no longer exists tell its own story,
+                // instead of failing the command with a bare 1.
+                let command = exec_string(
+                    &visit.pwd,
+                    &run.command_line(),
+                    visit.as_user.as_deref(),
+                    visit.method(),
                 );
                 let channel = match self.open(visit).await {
                     Ok(ch) => ch,
@@ -627,10 +667,7 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 // return path from here included — takes the job off it.
                 let (registered, mut kill_rx) = self.backend.jobs().register(
                     self.user_id,
-                    &format!(
-                        "{}@{}",
-                        visit.binding.secret_user, visit.binding.target_name
-                    ),
+                    &format!("{}@{}", visit.user(), visit.binding.target_name),
                     line,
                 );
                 let job_number = registered.number();
@@ -697,7 +734,7 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                     .record(Audit::CommandRan {
                         target: visit.label.clone(),
                         line: line.to_owned(),
-                        command: command_line,
+                        command: command.clone(),
                         set: run.set(),
                         status: ending.status,
                         timed_out: ending.timed_out,
@@ -745,9 +782,7 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             sh_quote(&named)
         );
         match self.query(visit, &query).await? {
-            answer @ Answer::Path(_) => {
-                self.cd_answer(visit, commands, line, &dir, answer).await
-            }
+            answer @ Answer::Path(_) => self.cd_answer(visit, commands, line, &dir, answer).await,
             // The target said nothing in time: it has not refused the cd,
             // and it has not said the directory is gone. Claim neither —
             // the failed prompt alone says the line did not go through.
@@ -789,6 +824,114 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 }
             }
         }
+    }
+
+    /// `become [USER]`. Alone: who the next line runs as. With a user: the
+    /// current one, nothing; the binding's, the way back; one no granted
+    /// command names, refused here before the target is asked, with a row;
+    /// a binding with no method, refused likewise. An available user is
+    /// probed once, as a run is wrapped, and the mode entered on the home
+    /// the target answers with. The target's refusal is shown, not recorded:
+    /// the target said it, as a failed command's words are not a denial.
+    async fn become_user(
+        &mut self,
+        visit: &mut Visit,
+        commands: &Commands,
+        line: &str,
+        user: Option<String>,
+    ) -> Result<(), AppError> {
+        let Some(user) = user else {
+            visit.last_status = 0;
+            return self.say(visit.user()).await;
+        };
+        if user == visit.user() {
+            visit.last_status = 0;
+            return Ok(());
+        }
+        if visit.method().is_none() {
+            visit.last_status = EXIT_NOT_ALLOWED;
+            self.say(self.tr.ls_become_blocked).await?;
+            self.log
+                .record(Audit::CommandDenied {
+                    target: visit.label.clone(),
+                    line: line.to_owned(),
+                    reason: DenyReason::BecomeBlocked,
+                })
+                .await;
+            return Ok(());
+        }
+        if user == visit.binding.secret_user {
+            self.unbecome(visit);
+            return Ok(());
+        }
+        let users = commands.become_users();
+        if !users.contains(&user) {
+            visit.last_status = EXIT_NOT_ALLOWED;
+            let words = if users.is_empty() {
+                fill!(self.tr.ls_become_none, user = user)
+            } else {
+                fill!(
+                    self.tr.ls_become_not_available,
+                    user = user,
+                    users = users.join(self.tr.list_separator)
+                )
+            };
+            self.say(&words).await?;
+            self.log
+                .record(Audit::CommandDenied {
+                    target: visit.label.clone(),
+                    line: line.to_owned(),
+                    reason: DenyReason::BecomeNotAllowed,
+                })
+                .await;
+            return Ok(());
+        }
+        match self
+            .ask(
+                visit,
+                &in_become("cd && pwd -P", Some(&user), visit.method()),
+            )
+            .await?
+        {
+            Answer::Path(home) => {
+                // The directory the client is in is kept for the way out;
+                // a switch from one user to another keeps the first one's.
+                if visit.as_user.is_none() {
+                    visit.saved_pwd = Some(visit.pwd.clone());
+                }
+                visit.oldpwd = visit.pwd.clone();
+                visit.as_user = Some(user);
+                visit.home = home.clone();
+                visit.pwd = home;
+            }
+            Answer::Failed(stderr) => {
+                visit.last_status = EXIT_FAILURE;
+                let words = String::from_utf8_lossy(&stderr);
+                let words = words.trim();
+                if !words.is_empty() {
+                    self.say(words).await?;
+                } else {
+                    self.say(&fill!(self.tr.ls_become_failed, user = user))
+                        .await?;
+                }
+            }
+            Answer::Silence => visit.last_status = EXIT_FAILURE,
+        }
+        Ok(())
+    }
+
+    /// The way back from a mode: `exit` in one, or `become` naming the
+    /// binding user. No probe: the binding user's home is known, and the
+    /// directory put back is checked the way every line's is.
+    fn unbecome(&self, visit: &mut Visit) {
+        visit.oldpwd = visit.pwd.clone();
+        visit.as_user = None;
+        visit.home = visit.binding_home.clone();
+        visit.pwd = visit
+            .saved_pwd
+            .take()
+            .unwrap_or_else(|| visit.binding_home.clone());
+        visit.last_status = 0;
     }
 
     async fn cd_denied(&self, visit: &Visit, line: &str, dir: &str) -> Result<(), AppError> {
@@ -891,6 +1034,13 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
     /// a failure: reading it as one would tell the user a slow target's
     /// directories no longer exist.
     async fn query(&self, visit: &mut Visit, command: &str) -> Result<Answer, AppError> {
+        let command = in_become(command, visit.as_user.as_deref(), visit.method());
+        self.ask(visit, &command).await
+    }
+
+    /// [`Self::query`] with the string run exactly as given: no become is
+    /// wrapped around it here.
+    async fn ask(&self, visit: &mut Visit, command: &str) -> Result<Answer, AppError> {
         let channel = self.open(visit).await?;
         let (outcome, stdout, stderr) = run::query(channel, command).await?;
         if !matches!(outcome, Outcome::Exited(_)) {
