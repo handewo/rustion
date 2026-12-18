@@ -464,15 +464,13 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             binding_home: String::new(),
             saved_pwd: None,
         };
-        let home = match self.query(&mut visit, "pwd -P").await {
-            Ok(Answer::Path(home)) => home,
-            other => {
-                if let Err(e) = other {
-                    warn!(
-                        "[{}] Limited shell cannot reach {}: {}",
-                        self.handler_id, visit.label, e
-                    );
-                }
+        let (landed, stderr) = match self.land(&mut visit).await {
+            Ok(landed) => landed,
+            Err(e) => {
+                warn!(
+                    "[{}] Limited shell cannot reach {}: {}",
+                    self.handler_id, visit.label, e
+                );
                 return self
                     .say(&fill!(
                         tr.ls_connect_failed,
@@ -481,6 +479,58 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                     .await;
             }
         };
+        let Some(landed) = landed else {
+            // The target said why on stderr — a profile's `cd` into a
+            // directory that is gone, `nologin` — and that is shown, as a
+            // become's refusal is; it said nothing, and the visit reads
+            // as unreachable.
+            let words = String::from_utf8_lossy(&stderr);
+            let words = words.trim();
+            if !words.is_empty() {
+                warn!(
+                    "[{}] Limited shell cannot enter {}: the target said {words:?}",
+                    self.handler_id, visit.label
+                );
+                return self.say(words).await;
+            }
+            warn!(
+                "[{}] Limited shell cannot reach {}: no directory answered the entry probe",
+                self.handler_id, visit.label
+            );
+            return self
+                .say(&fill!(
+                    tr.ls_connect_failed,
+                    target = visit.binding.target_name
+                ))
+                .await;
+        };
+        // Every line runs through the login shell's `-c`: one that cannot
+        // is refused here, by name, before any line is tried.
+        if !runs_lines(landed.shell.as_deref()) {
+            let shell = landed.shell.as_deref().unwrap_or("");
+            let shown = if shell.is_empty() { "(unset)" } else { shell };
+            warn!(
+                "[{}] Limited shell refuses {}: its login shell is {shown}",
+                self.handler_id, visit.label
+            );
+            return self
+                .say(&fill!(
+                    tr.ls_shell_refused,
+                    target = visit.binding.target_name,
+                    shell = shown
+                ))
+                .await;
+        }
+        debug!(
+            "[{}] {} entered: HOME {}, SHELL {}, LANG {}, PATH {}",
+            self.handler_id,
+            visit.label,
+            landed.home.as_deref().unwrap_or("(unset)"),
+            landed.shell.as_deref().unwrap_or("(unset)"),
+            landed.lang.as_deref().unwrap_or("(unset)"),
+            landed.path.as_deref().unwrap_or("(unset)")
+        );
+        let home = landed.dir;
         visit.home = home.clone();
         visit.pwd = home.clone();
         visit.binding_home = home.clone();
@@ -886,14 +936,35 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 .await;
             return Ok(());
         }
-        match self
-            .ask(
-                visit,
-                &in_become("cd && pwd -P", Some(&user), visit.method()),
-            )
-            .await?
-        {
-            Answer::Path(home) => {
+        match self.switch(visit, &user).await? {
+            // As at the entry: a login shell that cannot run lines is
+            // refused by name, and the mode is not entered.
+            Switch::Landed(landed) if !runs_lines(landed.shell.as_deref()) => {
+                let shell = landed.shell.as_deref().unwrap_or("");
+                let shown = if shell.is_empty() { "(unset)" } else { shell };
+                warn!(
+                    "[{}] Limited shell refuses to become {user} on {}: their login shell is {shown}",
+                    self.handler_id, visit.label
+                );
+                visit.last_status = EXIT_FAILURE;
+                self.say(&fill!(
+                    self.tr.ls_become_shell_refused,
+                    user = user,
+                    shell = shown
+                ))
+                .await?;
+            }
+            Switch::Landed(landed) => {
+                debug!(
+                    "[{}] {} became {user}: HOME {}, SHELL {}, LANG {}, PATH {}",
+                    self.handler_id,
+                    visit.label,
+                    landed.home.as_deref().unwrap_or("(unset)"),
+                    landed.shell.as_deref().unwrap_or("(unset)"),
+                    landed.lang.as_deref().unwrap_or("(unset)"),
+                    landed.path.as_deref().unwrap_or("(unset)")
+                );
+                let home = landed.dir;
                 // The directory the client is in is kept for the way out;
                 // a switch from one user to another keeps the first one's.
                 if visit.as_user.is_none() {
@@ -904,20 +975,29 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 visit.home = home.clone();
                 visit.pwd = home;
             }
-            Answer::Failed(stderr) => {
-                visit.last_status = EXIT_FAILURE;
-                let words = String::from_utf8_lossy(&stderr);
-                let words = words.trim();
-                if !words.is_empty() {
-                    self.say(words).await?;
-                } else {
-                    self.say(&fill!(self.tr.ls_become_failed, user = user))
-                        .await?;
-                }
-            }
-            Answer::Silence => visit.last_status = EXIT_FAILURE,
+            Switch::Failed(stderr) => return self.become_failed(visit, &user, &stderr).await,
+            Switch::Silence => visit.last_status = EXIT_FAILURE,
         }
         Ok(())
+    }
+
+    /// The switch probe failed: the target's words when it said any, and
+    /// the generic message when it said nothing.
+    async fn become_failed(
+        &self,
+        visit: &mut Visit,
+        user: &str,
+        stderr: &[u8],
+    ) -> Result<(), AppError> {
+        visit.last_status = EXIT_FAILURE;
+        let words = String::from_utf8_lossy(stderr);
+        let words = words.trim();
+        if !words.is_empty() {
+            self.say(words).await
+        } else {
+            self.say(&fill!(self.tr.ls_become_failed, user = user))
+                .await
+        }
     }
 
     /// The way back from a mode: `exit` in one, or `become` naming the
@@ -1038,6 +1118,28 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
         self.ask(visit, &command).await
     }
 
+    /// [`Self::ask`] for the entry probe ([`PROBE`]): `None` when it did
+    /// not answer a directory, with the target's stderr then.
+    async fn land(&self, visit: &mut Visit) -> Result<(Option<Landing>, Vec<u8>), AppError> {
+        let channel = self.open(visit).await?;
+        let (outcome, stdout, stderr) = run::query(channel, PROBE).await?;
+        Ok((landing(&outcome, &stdout), stderr))
+    }
+
+    /// [`Self::ask`] for the switch probe ([`SWITCH`], inside the become):
+    /// what the become user's environment answered, its stderr when it did
+    /// not answer a directory, or nothing in time.
+    async fn switch(&self, visit: &mut Visit, user: &str) -> Result<Switch, AppError> {
+        let channel = self.open(visit).await?;
+        let (outcome, stdout, stderr) =
+            run::query(channel, &in_become(SWITCH, Some(user), visit.method())).await?;
+        Ok(match landing(&outcome, &stdout) {
+            Some(landed) => Switch::Landed(landed),
+            None if matches!(outcome, Outcome::Exited(_)) => Switch::Failed(stderr),
+            None => Switch::Silence,
+        })
+    }
+
     /// [`Self::query`] with the string run exactly as given: no become is
     /// wrapped around it here.
     async fn ask(&self, visit: &mut Visit, command: &str) -> Result<Answer, AppError> {
@@ -1091,6 +1193,83 @@ enum Answer {
     Path(String),
     Failed(Vec<u8>),
     Silence,
+}
+
+/// What a switch probe learned from the target: the become user's
+/// [`Landing`], its stderr when it did not answer a directory, or nothing.
+enum Switch {
+    Landed(Landing),
+    Failed(Vec<u8>),
+    Silence,
+}
+
+/// How the shell enters a target, asked once per visit on its own channel:
+/// the directory the login landed in — `pwd -P`, the target's own answer,
+/// not the `$PWD` it was handed — then `$HOME`, `$SHELL`, `$LANG` and
+/// `$PATH`, one per line. Each is a shell builtin, so the probe asks nothing
+/// of the target beyond the login shell; only the directory is required,
+/// the rest is logged, and only those four variables are asked for, never
+/// the whole environment, which is not the bastion's to read.
+const PROBE: &str = "pwd -P; echo \"$HOME\"; echo \"$SHELL\"; echo \"$LANG\"; echo \"$PATH\"";
+
+/// How the shell switches to a become user ([`Shell::become_user`]): the
+/// entry probe after a bare `cd` to that user's home, the whole of it run
+/// inside the become, so every variable is the become user's. The probe is
+/// the switch: it reads the same as [`PROBE`], and its failure shows the
+/// target's words and writes no row.
+const SWITCH: &str =
+    "cd && pwd -P; echo \"$HOME\"; echo \"$SHELL\"; echo \"$LANG\"; echo \"$PATH\"";
+
+/// What the entry probe answered.
+#[derive(Debug, PartialEq, Eq)]
+struct Landing {
+    /// The directory the login landed in.
+    dir: String,
+    home: Option<String>,
+    shell: Option<String>,
+    lang: Option<String>,
+    path: Option<String>,
+}
+
+/// The entry probe's answer: the directory first, then up to three values;
+/// an unset variable comes back empty, and is `None`. Not a directory
+/// first, not a clean exit, or more lines than these: nothing.
+fn landing(outcome: &Outcome, stdout: &[u8]) -> Option<Landing> {
+    if !matches!(outcome, Outcome::Exited(0)) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stdout);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    // A path with a newline in it cannot be told from two lines.
+    let mut lines = text.split('\n');
+    let dir = lines.next()?;
+    if !dir.starts_with('/') {
+        return None;
+    }
+    let mut value = || lines.next().filter(|v| !v.is_empty()).map(str::to_owned);
+    let landed = Landing {
+        dir: dir.to_owned(),
+        home: value(),
+        shell: value(),
+        lang: value(),
+        path: value(),
+    };
+    // A sixth line: a path with a newline in it, or something else's words.
+    lines.next().is_none().then_some(landed)
+}
+
+/// Whether a login shell can run the shell's lines, every one of which is
+/// `-c '<line>'` through it: `sh`, `bash`, `zsh` and `dash` (Debian's
+/// `/bin/sh` under its own name) can, by the name they are called by; the
+/// rest — `ksh` untested, `csh` and `fish` of another syntax, `nologin` not
+/// at all — are refused, as is one not set.
+fn runs_lines(shell: Option<&str>) -> bool {
+    shell.is_some_and(|shell| {
+        matches!(
+            shell.rsplit('/').next(),
+            Some("sh" | "bash" | "zsh" | "dash")
+        )
+    })
 }
 
 /// `cd -- '<dir>' && pwd -P`: how the shell asks the target whether a

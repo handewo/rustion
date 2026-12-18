@@ -2,8 +2,9 @@
 //! `tokio::io::duplex`. The target records what reaches it, so the tests can
 //! assert on the exact exec string, the pty request, the input and EOF.
 
-use super::commands::in_become;
+use super::commands::{in_become, sh_quote};
 use super::run::{self, CommandInput, Job, Outcome, ShellInput, Terminal};
+use super::{PROBE, SWITCH};
 use crate::database::models::BecomeMethod;
 use bytes::Bytes;
 use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
@@ -36,9 +37,19 @@ struct Target {
     /// more slowly than their timeout: to the shell, not answered at all.
     slow_queries: Arc<std::sync::atomic::AtomicBool>,
     /// The users the fake can be become into, and the home each switch
-    /// probe (`cd && pwd -P` inside the become) answers. A user not here
+    /// probe ([`SWITCH`] inside the become) answers. A user not here
     /// gets the program's own refusal.
     become_homes: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// What the switch probe answers for a user's `$SHELL`; a user not
+    /// here is `/bin/bash`.
+    become_shells: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// What the entry probe answers for `$SHELL`; `None` is `/bin/bash`.
+    /// `$HOME`, `$LANG` and `$PATH` it always answers as `/home/u`,
+    /// `en_US.UTF-8` and `/usr/bin:/bin`.
+    shell: Arc<Mutex<Option<String>>>,
+    /// When set, the entry probe fails with this on stderr instead of
+    /// answering: the words a login left behind.
+    entry_failure: Arc<Mutex<Option<String>>>,
 }
 
 impl Target {
@@ -191,13 +202,25 @@ impl ru_server::Handler for Target {
             None => cmd.clone(),
         };
         let (bare, as_who) = unwrap_become(&rest);
-        // The switch probe, `cd && pwd -P` inside the become: the home the
+        // The switch probe, [`SWITCH`] inside the become: the home the
         // user can be become into, or the program's own words.
-        if bare == "cd && pwd -P" {
+        if bare == SWITCH {
             let (user, method) = as_who.as_ref().expect("the probe always comes wrapped");
             return match self.become_homes.lock().unwrap().get(user) {
                 Some(home) => {
-                    session.data(channel, Bytes::from(format!("{home}\n")))?;
+                    let shell = self
+                        .become_shells
+                        .lock()
+                        .unwrap()
+                        .get(user)
+                        .cloned()
+                        .unwrap_or("/bin/bash".into());
+                    session.data(
+                        channel,
+                        Bytes::from(format!(
+                            "{home}\n{home}\n{shell}\nen_US.UTF-8\n/usr/bin:/bin\n"
+                        )),
+                    )?;
                     finish(session, channel, 0)
                 }
                 None => {
@@ -229,6 +252,27 @@ impl ru_server::Handler for Target {
                 1
             };
             return finish(session, channel, status);
+        }
+        if cmd == PROBE {
+            if let Some(words) = self.entry_failure.lock().unwrap().clone() {
+                if !words.is_empty() {
+                    session.extended_data(channel, 1, Bytes::from(words))?;
+                }
+                return finish(session, channel, 1);
+            }
+            let shell = self
+                .shell
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or("/bin/bash".into());
+            session.data(
+                channel,
+                Bytes::from(format!(
+                    "/home/u\n/home/u\n{shell}\nen_US.UTF-8\n/usr/bin:/bin\n"
+                )),
+            )?;
+            return finish(session, channel, 0);
         }
         match program.as_str() {
             "pwd -P" if !bare.contains("&&") => {
@@ -679,22 +723,23 @@ async fn queries_collect_the_output() {
     let (client, _) = connect_to(target).await;
     for method in [BecomeMethod::Sudo, BecomeMethod::Su] {
         let channel = client.channel_open_session().await.unwrap();
-        let (outcome, stdout, _) = run::query(
-            channel,
-            &in_become("cd && pwd -P", Some("oper"), Some(method)),
-        )
-        .await
-        .unwrap();
+        let (outcome, stdout, _) =
+            run::query(channel, &in_become(SWITCH, Some("oper"), Some(method)))
+                .await
+                .unwrap();
         assert_eq!(
             (outcome, stdout),
-            (Outcome::Exited(0), b"/home/oper\n".to_vec()),
+            (
+                Outcome::Exited(0),
+                b"/home/oper\n/home/oper\n/bin/bash\nen_US.UTF-8\n/usr/bin:/bin\n".to_vec()
+            ),
             "{method:?}"
         );
     }
     let channel = client.channel_open_session().await.unwrap();
     let (outcome, _, stderr) = run::query(
         channel,
-        &in_become("cd && pwd -P", Some("dev"), Some(BecomeMethod::Su)),
+        &in_become(SWITCH, Some("dev"), Some(BecomeMethod::Su)),
     )
     .await
     .unwrap();
@@ -708,7 +753,7 @@ async fn queries_collect_the_output() {
     let channel = client.channel_open_session().await.unwrap();
     let (outcome, _, stderr) = run::query(
         channel,
-        &in_become("cd && pwd -P", Some("dev"), Some(BecomeMethod::Sudo)),
+        &in_become(SWITCH, Some("dev"), Some(BecomeMethod::Sudo)),
     )
     .await
     .unwrap();
@@ -726,23 +771,25 @@ fn the_fake_unwraps_both_become_forms() {
         ("/usr/bin/whoami", Some(("oper".into(), BecomeMethod::Sudo)))
     );
     let (bare, who) =
-        unwrap_become(in_become("cd && pwd -P", Some("oper"), Some(BecomeMethod::Su)).as_str());
+        unwrap_become(in_become(SWITCH, Some("oper"), Some(BecomeMethod::Su)).as_str());
     assert_eq!(
         (bare.as_str(), who),
-        ("cd && pwd -P", Some(("oper".into(), BecomeMethod::Su)))
+        (SWITCH, Some(("oper".into(), BecomeMethod::Su)))
     );
     assert_eq!(
         unwrap_become("cd -- '/home/u' && pwd -P"),
         ("cd -- '/home/u' && pwd -P".to_owned(), None)
     );
     assert_eq!(
-        unquote_sh("'/bin/sh -c '\\''cd && pwd -P'\\'''"),
-        "/bin/sh -c 'cd && pwd -P'"
+        unquote_sh(&format!("'/bin/sh -c {}'", sh_quote(SWITCH))),
+        format!("/bin/sh -c {}", sh_quote(SWITCH))
     );
 }
 
 mod through_the_bastion {
-    use super::{AnyHostKey, Ev, Target};
+    use super::super::commands::in_become;
+    use super::super::{Landing, PROBE, SWITCH, landing, runs_lines};
+    use super::{AnyHostKey, Ev, Outcome, Target};
     use crate::config::Config;
     use crate::database::Uuid;
     use crate::database::common::InternalUuids;
@@ -1239,7 +1286,7 @@ mod through_the_bastion {
         assert_eq!(
             execs,
             [
-                "pwd -P",
+                PROBE,
                 "cd -- '/home/u' || exit 125; /usr/bin/df -h",
                 "cd -- '/home/u' && cd -- '/var/log/nope' && pwd -P",
                 "cd -- '/home/u' && pwd -P",
@@ -1336,7 +1383,7 @@ mod through_the_bastion {
         assert_eq!(
             execs,
             [
-                "pwd -P",
+                PROBE,
                 "cd -- '/home/u' || exit 125; /usr/bin/df -h | /usr/bin/grep home",
                 "cd -- '/home/u' || exit 125; /usr/bin/df -h && /bin/false",
             ]
@@ -1660,7 +1707,7 @@ mod through_the_bastion {
         assert_eq!(
             execs,
             [
-                "pwd -P",
+                PROBE,
                 // The run itself, then the check that finds the directory
                 // still there — which is what keeps the 125 the command's
                 // own instead of reading it as the sentinel.
@@ -1753,7 +1800,7 @@ mod through_the_bastion {
         assert_eq!(
             execs,
             [
-                "pwd -P",
+                PROBE,
                 "cd -- '/home/u' || exit 125; /usr/bin/code125",
                 "cd -- '/home/u' && pwd -P",
                 "cd -- '/home/u' && cd -- '/var/log' && pwd -P",
@@ -1826,7 +1873,7 @@ mod through_the_bastion {
                 _ => None,
             })
             .collect();
-        assert_eq!(execs.first().map(String::as_str), Some("pwd -P"));
+        assert_eq!(execs.first().map(String::as_str), Some(PROBE));
         execs.remove(0);
         let mut want = Vec::new();
         for _ in 0..3 {
@@ -1920,7 +1967,7 @@ mod through_the_bastion {
         assert_eq!(
             execs,
             [
-                "pwd -P",
+                PROBE,
                 "cd -- '/home/u' && cd -- '/var/log/gone' && pwd -P",
                 "cd -- '/var/log/gone' || exit 125; /bin/rmdir /var/log/gone",
                 // Both runs fail on the dead directory, each followed by
@@ -2020,7 +2067,7 @@ mod through_the_bastion {
         assert_eq!(
             execs,
             [
-                "pwd -P",
+                PROBE,
                 "cd -- '/home/u' && cd -- '/var/log/gone' && pwd -P",
                 "cd -- '/var/log/gone' || exit 125; /bin/rmdir /var/log/gone",
                 // A relative `cd` dies on the working directory, and the
@@ -2159,15 +2206,15 @@ mod through_the_bastion {
         assert_eq!(
             execs(&fake),
             [
-                "pwd -P".to_owned(),
+                PROBE.to_owned(),
                 "cd -- '/home/u' || exit 125; /usr/bin/whoami".to_owned(),
                 "cd -- '/home/u' && cd -- '/srv' && pwd -P".to_owned(),
                 "cd -- '/srv' || exit 125; /usr/bin/df -h".to_owned(),
-                "sudo -n -u oper -- /bin/sh -c 'cd && pwd -P'".to_owned(),
+                in_become(SWITCH, Some("oper"), Some(BecomeMethod::Sudo)),
                 "cd -- '/home/oper' || exit 125; sudo -n -u oper -- /bin/sh -c '/usr/bin/whoami'".to_owned(),
                 "sudo -n -u oper -- /bin/sh -c 'cd -- '\\''/home/oper'\\'' && cd -- '\\''/var/log'\\'' && pwd -P'".to_owned(),
                 "cd -- '/srv' || exit 125; /usr/bin/df -h".to_owned(),
-                "sudo -n -u oper -- /bin/sh -c 'cd && pwd -P'".to_owned(),
+                in_become(SWITCH, Some("oper"), Some(BecomeMethod::Sudo)),
             ]
         );
         // The row of a run in the mode keeps the binding's label and the
@@ -2250,9 +2297,9 @@ mod through_the_bastion {
         assert_eq!(
             execs(&fake),
             [
-                "pwd -P".to_owned(),
+                PROBE.to_owned(),
                 "cd -- '/home/u' && cd -- '/srv' && pwd -P".to_owned(),
-                "sudo -n -u oper -- /bin/sh -c 'cd && pwd -P'".to_owned(),
+                in_become(SWITCH, Some("oper"), Some(BecomeMethod::Sudo)),
                 "cd -- '/srv' || exit 125; /usr/bin/whoami".to_owned(),
             ]
         );
@@ -2307,9 +2354,10 @@ mod through_the_bastion {
 
         let execs = execs(&fake);
         for want in [
-            "su oper -c '/bin/sh -c '\\''cd && pwd -P'\\'''",
-            "cd -- '/home/oper' || exit 125; su oper -c '/bin/sh -c '\\''/usr/bin/whoami'\\'''",
-            "su dev -c '/bin/sh -c '\\''cd && pwd -P'\\'''",
+            in_become(SWITCH, Some("oper"), Some(BecomeMethod::Su)),
+            "cd -- '/home/oper' || exit 125; su oper -c '/bin/sh -c '\\''/usr/bin/whoami'\\'''"
+                .to_owned(),
+            in_become(SWITCH, Some("dev"), Some(BecomeMethod::Su)),
         ] {
             assert!(execs.contains(&want.to_owned()), "{want:?}: {execs:?}");
         }
@@ -2357,7 +2405,7 @@ mod through_the_bastion {
                 .await
                 .contains(r#""reason":"become_blocked""#)
         );
-        assert_eq!(execs(&fake), ["pwd -P".to_owned()]);
+        assert_eq!(execs(&fake), [PROBE.to_owned()]);
 
         a.type_line("exit").await;
         a.until("> ").await;
@@ -2395,7 +2443,7 @@ mod through_the_bastion {
                 .await
                 .contains(r#""reason":"become_not_allowed""#)
         );
-        assert_eq!(execs(&fake), ["pwd -P".to_owned()]);
+        assert_eq!(execs(&fake), [PROBE.to_owned()]);
 
         a.type_line("exit").await;
         a.until("> ").await;
@@ -2503,5 +2551,259 @@ mod through_the_bastion {
         a.until("> ").await;
         a.type_line("exit").await;
         a.until_closed().await;
+    }
+
+    /// What the target says of itself when the shell enters it: the
+    /// directory, then `$HOME`, `$SHELL`, `$LANG` and `$PATH`, one per line.
+    /// Only the directory is required; a value the target did not set is empty
+    /// and read as `None`.
+    #[test]
+    fn the_entry_probe_reads_the_directory_then_the_environment() {
+        assert_eq!(
+            PROBE,
+            r#"pwd -P; echo "$HOME"; echo "$SHELL"; echo "$LANG"; echo "$PATH""#
+        );
+        assert_eq!(
+            landing(
+                &Outcome::Exited(0),
+                b"/home/u\n/root\n/bin/bash\nen_US.UTF-8\n/usr/bin:/bin\n"
+            ),
+            Some(Landing {
+                dir: "/home/u".into(),
+                home: Some("/root".into()),
+                shell: Some("/bin/bash".into()),
+                lang: Some("en_US.UTF-8".into()),
+                path: Some("/usr/bin:/bin".into()),
+            })
+        );
+        // Unset variables come back empty: known, and not set.
+        assert_eq!(
+            landing(&Outcome::Exited(0), b"/\n\n\n\n\n"),
+            Some(Landing {
+                dir: "/".into(),
+                home: None,
+                shell: None,
+                lang: None,
+                path: None,
+            })
+        );
+        // Short answers still give the directory.
+        assert_eq!(
+            landing(&Outcome::Exited(0), b"/home/u\n"),
+            Some(Landing {
+                dir: "/home/u".into(),
+                home: None,
+                shell: None,
+                lang: None,
+                path: None,
+            })
+        );
+        // Not a directory first, or not a clean exit: nothing.
+        assert_eq!(landing(&Outcome::Exited(0), b"bash\n"), None);
+        assert_eq!(landing(&Outcome::Exited(0), b"home/u\n"), None);
+        assert_eq!(landing(&Outcome::Exited(1), b"/home/u\n"), None);
+        assert_eq!(landing(&Outcome::Closed, b"/home/u\n"), None);
+    }
+
+    /// The login shell has to be able to run `sh -c` lines: `sh`, `bash`,
+    /// `zsh` and `dash` are the ones known to, by the name they are called
+    /// by.
+    #[test]
+    fn only_sh_bash_zsh_and_dash_run_lines() {
+        for shell in [
+            "/bin/sh",
+            "/bin/bash",
+            "/usr/local/bin/zsh",
+            "sh",
+            "/bin/dash",
+        ] {
+            assert!(runs_lines(Some(shell)), "{shell}");
+        }
+        for shell in [
+            "/bin/ksh",
+            "/bin/csh",
+            "/bin/fish",
+            "/sbin/nologin",
+            "",
+            "/bin/bashx",
+        ] {
+            assert!(!runs_lines(Some(shell)), "{shell:?}");
+        }
+        assert!(!runs_lines(None));
+    }
+
+    /// The entry probe is one exec asking for the directory, `$HOME`,
+    /// `$SHELL`, `$LANG` and `$PATH`: the directory is where the visit
+    /// starts, and
+    /// the rest is logged. `sh`, `bash` and `zsh` all get in.
+    #[tokio::test]
+    async fn the_entry_probe_asks_for_the_login_shell_home_and_lang() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) = target_with(&server, f, luka, CONFIG, None).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        let mut want = Vec::new();
+        for shell in [None, Some("/bin/sh"), Some("/bin/zsh"), Some("/bin/dash")] {
+            *fake.shell.lock().unwrap() = shell.map(str::to_owned);
+            a.type_line(&target).await;
+            a.until(&format!("root@{target}\x1b[96m> ")).await;
+            // The visit starts in the directory the probe named.
+            a.type_line("pwd").await;
+            a.until("/home/u\r\n").await;
+            a.type_line("exit").await;
+            a.until(TOP_PROMPT).await;
+            want.push(PROBE.to_owned());
+        }
+        a.type_line("exit").await;
+        a.until_closed().await;
+        assert_eq!(execs(&fake), want);
+    }
+
+    /// A login shell that cannot run `sh -c` lines is refused by name, the
+    /// target is asked nothing more, and the user stays at `>`. A shell
+    /// the target did not set is refused the same way, as unset.
+    #[tokio::test]
+    async fn a_login_shell_that_cannot_run_lines_is_refused() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) = target_with(&server, f, luka, CONFIG, None).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        let mut want = Vec::new();
+        for (shell, shown) in [("/bin/ksh", "/bin/ksh"), ("", "(unset)")] {
+            *fake.shell.lock().unwrap() = Some(shell.to_owned());
+            a.type_line(&target).await;
+            a.until(&format!(
+                "its login shell is {shown}, not sh, bash, zsh or dash"
+            ))
+            .await;
+            // Back at `>` with nothing entered: no visit, no recording.
+            a.until(TOP_PROMPT).await;
+            assert!(!a.text.contains("Type help to list commands"));
+            want.push(PROBE.to_owned());
+        }
+        a.type_line("exit").await;
+        a.until_closed().await;
+        assert_eq!(execs(&fake), want);
+    }
+    /// The switch probe is the entry probe after a bare `cd` to the
+    /// become user's home, run inside the become.
+    #[test]
+    fn the_switch_probe_is_the_entry_probe_after_a_cd() {
+        assert_eq!(
+            SWITCH,
+            concat!(
+                "cd && ",
+                "pwd -P; echo \"$HOME\"; echo \"$SHELL\"; echo \"$LANG\"; echo \"$PATH\""
+            )
+        );
+        assert!(SWITCH.ends_with(PROBE));
+    }
+
+    /// A become user whose login shell cannot run `sh -c` lines is refused
+    /// by name: the mode is not entered, the next line runs as the binding
+    /// user, and the target is asked nothing more for the switch. As every
+    /// refusal by the target, it writes no row.
+    #[tokio::test]
+    async fn a_become_user_whose_shell_cannot_run_lines_is_refused() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) =
+            target_with(&server, f, luka, BECOME_CONFIG, Some(BecomeMethod::Su)).await;
+        fake.become_shells
+            .lock()
+            .unwrap()
+            .insert("oper".into(), "/bin/ksh".into());
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        a.until(&format!("root@{target}\x1b[96m> ")).await;
+
+        a.type_line("become oper").await;
+        a.until("Cannot become oper: their login shell is /bin/ksh")
+            .await;
+        a.until(&format!("root@{target} \x1b[91m[1]\x1b[96m> "))
+            .await;
+        // Still the binding user.
+        a.type_line("whoami").await;
+        a.until("root\r\n").await;
+        a.until(&format!("root@{target}\x1b[96m> ")).await;
+
+        a.type_line("exit").await;
+        a.until(TOP_PROMPT).await;
+        a.type_line("exit").await;
+        a.until_closed().await;
+
+        assert_eq!(
+            execs(&fake),
+            [
+                PROBE.to_owned(),
+                in_become(SWITCH, Some("oper"), Some(BecomeMethod::Su)),
+                "cd -- '/home/u' || exit 125; /usr/bin/whoami".to_owned(),
+            ]
+        );
+        assert!(denied_rows(&mut server, luka).await.is_empty());
+    }
+
+    /// The entry probe failing with words on stderr shows them, as a
+    /// become's does: the login did not land in a directory, and the
+    /// target said why. Failing silently is still "cannot connect".
+    #[tokio::test]
+    async fn a_failed_entry_probe_shows_the_targets_words() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) = target_with(&server, f, luka, CONFIG, None).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        for (words, shown) in [
+            (
+                "/bin/sh: cd: can't cd to /gone\n",
+                "/bin/sh: cd: can't cd to /gone",
+            ),
+            ("", "Cannot connect to"),
+        ] {
+            *fake.entry_failure.lock().unwrap() = Some(words.to_owned());
+            a.type_line(&target).await;
+            a.until(shown).await;
+            // Back at `>`: no visit was started.
+            a.until(TOP_PROMPT).await;
+            assert!(!a.text.contains("Type help to list commands"));
+        }
+        a.type_line("exit").await;
+        a.until_closed().await;
+        assert_eq!(execs(&fake), [PROBE.to_owned(), PROBE.to_owned()]);
     }
 }

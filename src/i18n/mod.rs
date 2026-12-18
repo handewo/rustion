@@ -494,6 +494,8 @@ strings! {
     /// `{target}`
     ls_connect_failed,
     ls_entered,
+    /// `{target}`, `{shell}`
+    ls_shell_refused,
     ls_revoked,
     /// `{name}`
     ls_unknown_command,
@@ -706,6 +708,8 @@ strings! {
     ls_become_blocked,
     /// `{user}`
     ls_become_failed,
+    /// `{user}`, `{shell}`
+    ls_become_shell_refused,
     ls_help_become,
     /// `{users}`
     ls_help_become_detail,

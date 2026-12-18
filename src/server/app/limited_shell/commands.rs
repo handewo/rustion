@@ -1355,7 +1355,7 @@ mod tests {
     #[test]
     fn help_lists_commands_builtins_and_cd() {
         let text = Commands::new(vec![ops()], "root")
-            .help(&tr(), tr().ls_help_exit)
+            .help(tr(), tr().ls_help_exit)
             .join("\n");
         for want in [
             "Commands:",
@@ -1545,7 +1545,7 @@ mod tests {
                 },
             }
         );
-        assert_eq!(err.message(&tr()), "df: runs as root");
+        assert_eq!(err.message(tr()), "df: runs as root");
     }
 
     #[test]
@@ -1566,9 +1566,9 @@ mod tests {
             Ok(Line::Run(_))
         ));
         let err = as_(&commands, "whoami", "/", Some("dev")).unwrap_err();
-        assert_eq!(err.message(&tr()), "whoami: runs as root, oper");
+        assert_eq!(err.message(tr()), "whoami: runs as root, oper");
         let err = as_(&commands, "share /srv/x", "/", Some("root")).unwrap_err();
-        assert_eq!(err.message(&tr()), "share: runs as oper, dev");
+        assert_eq!(err.message(tr()), "share: runs as oper, dev");
     }
 
     #[test]
@@ -1583,22 +1583,22 @@ mod tests {
             "whoami && df",
         ] {
             let err = as_(&commands, line, "/", Some("oper")).unwrap_err();
-            assert_eq!(err.message(&tr()), "df: runs as root", "{line}");
+            assert_eq!(err.message(tr()), "df: runs as root", "{line}");
         }
         // At the binding prompt `share` is the one: `whoami` runs there.
         let err = commands
             .parse("whoami && share /srv/x", "/", None)
             .unwrap_err();
-        assert_eq!(err.message(&tr()), "share: runs as oper, dev");
+        assert_eq!(err.message(tr()), "share: runs as oper, dev");
     }
 
     #[test]
     fn not_as_user_is_worded_and_coded_126() {
         let err = shared().parse("share /srv/x", "/", None).unwrap_err();
-        assert_eq!(err.message(&tr()), "share: runs as oper, dev");
+        assert_eq!(err.message(tr()), "share: runs as oper, dev");
         assert_eq!(err.reason(), DenyReason::NotAsUser);
         assert_eq!(
-            err.reason().text(&tr()),
+            err.reason().text(tr()),
             "does not run as the user at the prompt"
         );
         assert_eq!(err.code(), 126);
@@ -1607,14 +1607,14 @@ mod tests {
     #[test]
     fn help_for_a_command_shows_who_it_runs_as() {
         let commands = shared();
-        let lines = commands.help_for("share", &tr()).unwrap();
+        let lines = commands.help_for("share", tr()).unwrap();
         assert!(
             lines.contains(&"Runs as: oper, dev".to_owned()),
             "{lines:?}"
         );
         assert!(
             !commands
-                .help_for("df", &tr())
+                .help_for("df", tr())
                 .unwrap()
                 .iter()
                 .any(|l| l.starts_with("Runs as"))
@@ -1649,7 +1649,7 @@ mod tests {
 
     #[test]
     fn help_lists_become() {
-        let lines = Commands::new(vec![ops()], "root").help(&tr(), tr().ls_help_exit);
+        let lines = Commands::new(vec![ops()], "root").help(tr(), tr().ls_help_exit);
         let row = lines
             .iter()
             .find(|l| l.starts_with("  become [USER]"))
@@ -1670,16 +1670,16 @@ mod tests {
         );
         // The built-in's usage, not the set's.
         assert_eq!(
-            commands.help_for("become", &tr()),
+            commands.help_for("become", tr()),
             Some(vec!["become [USER]".to_owned()])
         );
-        assert!(commands.help_for("df", &tr()).is_some());
+        assert!(commands.help_for("df", tr()).is_some());
     }
 
     #[test]
     fn the_exit_row_says_back_in_a_mode() {
         let commands = Commands::new(vec![ops()], "root");
-        let lines = commands.help(&tr(), "Back to root");
+        let lines = commands.help(tr(), "Back to root");
         assert!(
             lines
                 .iter()
@@ -1692,17 +1692,17 @@ mod tests {
     fn become_help_names_the_users_says_none_or_says_blocked() {
         assert_eq!(shared().become_users(), ["dev", "oper", "root"]);
         assert_eq!(
-            shared().become_help(&tr(), Some(BecomeMethod::Sudo)),
+            shared().become_help(tr(), Some(BecomeMethod::Sudo)),
             ["become [USER]", "", "Available here: dev, oper, root"]
         );
         assert_eq!(
-            shared().become_help(&tr(), None),
+            shared().become_help(tr(), None),
             ["become [USER]", "", "Become is not enabled here"]
         );
         let plain = Commands::new(vec![ops()], "root");
         assert!(plain.become_users().is_empty());
         assert_eq!(
-            plain.become_help(&tr(), Some(BecomeMethod::Sudo)),
+            plain.become_help(tr(), Some(BecomeMethod::Sudo)),
             ["become [USER]", "", "No command here runs as another user"]
         );
     }
