@@ -1,3 +1,4 @@
+/// ported from [asciinema](https://github.com/asciinema/asciinema/tree/v3.2.1)
 pub mod asciicast;
 mod encoder;
 mod error;
@@ -59,6 +60,7 @@ async fn get_term_info(term_type: Option<String>, size: (u16, u16)) -> Result<Te
         type_: term_type,
         version: None,
         size: size.into(),
+        theme: None,
     })
 }
 

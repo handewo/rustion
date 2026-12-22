@@ -37,6 +37,7 @@ impl FileWriter {
             term_rows: self.metadata.term.size.1,
             term_type: self.metadata.term.type_.clone(),
             term_version: self.metadata.term.version.clone(),
+            term_theme: self.metadata.term.theme.clone(),
             timestamp: Some(timestamp),
             idle_time_limit: self.metadata.idle_time_limit,
             command: self.metadata.command.as_ref().cloned(),

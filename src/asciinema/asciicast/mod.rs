@@ -1,6 +1,7 @@
 mod util;
 mod v3;
 
+use super::tty::TtyTheme;
 use super::{Error, Result};
 use std::collections::HashMap;
 use std::fs;
@@ -19,6 +20,7 @@ pub struct Header {
     pub term_rows: u16,
     pub term_type: Option<String>,
     pub term_version: Option<String>,
+    pub term_theme: Option<TtyTheme>,
     pub timestamp: Option<u64>,
     pub idle_time_limit: Option<f64>,
     pub command: Option<String>,
@@ -47,6 +49,7 @@ impl Default for Header {
             term_rows: 24,
             term_type: None,
             term_version: None,
+            term_theme: None,
             timestamp: None,
             idle_time_limit: None,
             command: None,

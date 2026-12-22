@@ -90,11 +90,14 @@ impl Parser {
         mut self,
         lines: I,
     ) -> Asciicast<'a> {
+        let term_theme = self.header.term.theme.as_ref().map(|t| t.into());
+
         let header = Header {
             term_cols: self.header.term.cols,
             term_rows: self.header.term.rows,
             term_type: self.header.term.type_.clone(),
             term_version: self.header.term.version.clone(),
+            term_theme,
             timestamp: self.header.timestamp,
             idle_time_limit: self.header.idle_time_limit,
             command: self.header.command.clone(),
@@ -413,7 +416,7 @@ impl From<&Header> for V3Header {
                 rows: header.term_rows,
                 type_: header.term_type.clone(),
                 version: header.term_version.clone(),
-                theme: None,
+                theme: header.term_theme.as_ref().map(|t| t.into()),
             },
             timestamp: header.timestamp,
             idle_time_limit: header.idle_time_limit,

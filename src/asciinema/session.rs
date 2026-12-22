@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::asciinema::Result;
-use crate::asciinema::tty::{RawTty, TtySize};
+use crate::asciinema::tty::{RawTty, TtySize, TtyTheme};
 use crate::asciinema::util::Utf8Decoder;
 
 #[derive(Clone)]
@@ -35,6 +35,7 @@ pub struct TermInfo {
     pub type_: Option<String>,
     pub version: Option<String>,
     pub size: TtySize,
+    pub theme: Option<TtyTheme>,
 }
 
 #[derive(Clone)]
