@@ -152,6 +152,39 @@ load (`ConfigError::InvalidBecome`), and a set shared by targets whose bound use
 has other names spells the binding user per target or leaves the command to the
 named users only.
 
+### Target classes
+
+`target.kind` is what a target is, a `TargetKind` stored as a small integer
+(`entity/target.rs`; `NOT NULL`, and a database from before the column gets it
+with `0` from `migrations/005-target-kind-not-null.sql`): `Linux`, `CiscoIos`, `HuaweiVrp`,
+`H3cComware` and `JuniperJunos`. The admin target form picks it with a
+radio field, and the database panel shows it as a column. `TargetKind::is_network_os`
+is the one branch the rest of the app reads: true for the four switch vendors,
+false for Linux. SONiC is Debian with bash, so it is a `Linux` target and takes every
+Linux path unchanged (entry probe, `cd`, chains, `become`, SFTP).
+
+On a network-OS target:
+
+- `Target::build_connect` appends `hmac-sha1-etm@openssh.com` and `hmac-sha1` to
+  the offered MACs, after the defaults, so a device with a better MAC still picks
+  it. Auth is whatever the binding's secret holds, as on a host: a key when the
+  secret has one, otherwise the password.
+- The limited shell enters with no probe and no landing: `help`, `rjobs`, `rkill`
+  and `exit` are its built-ins, and each approved line runs as its own `exec`,
+  bare — `switch_exec`, with Junos lines carrying `| no-more` — after one
+  pager command per visit (`pager_off`: `terminal length 0` for Cisco,
+  `screen-length disable` for VRP and Comware, nothing for Junos). `cd`, `pwd`,
+  `become`, `help become`, a chain, and a command with `pipein`, `pipeout`, `pty`,
+  `stdin` or a `become` list are refused on the bastion with `Not on a switch: X`
+  (`DenyReason::NotOnSwitch`, code 2, a `command_denied` row) by
+  `commands::switch_refusal`, after parsing, so nothing reaches the device.
+- SFTP is refused (`ConnectTarget::sftp_on_target`), with an `sftp_refused` row.
+- The interactive PTY passthrough is untouched.
+
+Huawei VRP and H3C Comware often do not honour SSH `exec` (shell only); on those
+the interactive passthrough is the supported path. Old IOS also needs a sha1 KEX,
+which is not offered.
+
 `database` is a sea-orm connection URL, passed to sea-orm verbatim. The scheme
 selects the driver, so it is the whole of the backend choice
 (`database::SUPPORTED_SCHEMES` is validated at config load; everything past the

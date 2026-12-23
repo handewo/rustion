@@ -544,6 +544,17 @@ impl<B: 'static + HandlerBackend + Send + Sync> ru_server::Handler for BastionHa
         }
 
         let ctx = app.sftp_context(crate::database::common::InternalUuids::get().sftp);
+        // A switch's SSH server has no filesystem: there is nothing to
+        // proxy, and asking would only be an error on the device.
+        if !app.sftp_on_target() {
+            debug!("[{}] sftp refused on {}: not a host", self.id, ctx.label);
+            ctx.log
+                .record(Audit::SftpRefused {
+                    target: ctx.label.clone(),
+                })
+                .await;
+            return refuse(session, channel_id);
+        }
         if !ctx.allow_session().await {
             debug!("[{}] sftp denied on {}", self.id, ctx.label);
             ctx.log

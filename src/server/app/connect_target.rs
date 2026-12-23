@@ -266,6 +266,12 @@ where
         )
     }
 
+    /// Whether the target has a filesystem to proxy: a switch running a
+    /// network operating system does not.
+    pub(crate) fn sftp_on_target(&self) -> bool {
+        !self.target.kind.is_network_os()
+    }
+
     pub(crate) fn sftp_context(&self, actions: SftpActions) -> SftpContext<B> {
         SftpContext {
             handler_id: self.handler_id,
@@ -868,4 +874,58 @@ pub enum ConnectTargetError {
     /// The action's permission check said no.
     #[error("Permission deny")]
     Permission,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::fixture;
+    use crate::server::{BastionServer, HandlerBackend};
+
+    /// SFTP is proxied to a Linux host and refused on a switch:
+    /// a target running a network operating system has no filesystem.
+    #[tokio::test]
+    async fn sftp_is_refused_on_a_switch_and_proxied_on_a_host() {
+        let db = fixture::seed().await;
+        let mut config = crate::config::Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        let server = BastionServer::with_config(config).await.expect("server");
+        let backend = Arc::new(server);
+        let f = &db.fixture;
+        for (name, allowed) in [
+            ("sun", true),
+            ("mars1", false), // Cisco IOS
+            ("mars2", false), // Huawei VRP
+            ("mars3", false), // H3C Comware
+            ("mars4", false), // Junos
+        ] {
+            let id = f.target(name);
+            let target = backend
+                .db_repository()
+                .get_target_by_id(id, true)
+                .await
+                .unwrap()
+                .expect("target");
+            let app = ConnectTarget::new_with_target(
+                Uuid::now_v7(),
+                f.admin_id,
+                backend.clone(),
+                None,
+                EventLogger::new(
+                    backend.clone(),
+                    Uuid::now_v7(),
+                    f.admin_id,
+                    EventKind::Target,
+                ),
+                target,
+                TargetSecretName {
+                    target_id: id,
+                    target_name: name.to_owned(),
+                    ..Default::default()
+                },
+            )
+            .expect("app");
+            assert_eq!(app.sftp_on_target(), allowed, "{name}");
+        }
+    }
 }

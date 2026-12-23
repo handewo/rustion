@@ -23,6 +23,7 @@ pub(crate) use run::{CommandInput, ShellInput, Terminal};
 use super::PtyParams;
 use super::recording::{Recording, SharedRecording, no_recording};
 use crate::database::Uuid;
+use crate::database::entity::target::TargetKind;
 use crate::database::models::{
     BecomeMethod, HistoryScope, Target, TargetSecretName, session_recording,
 };
@@ -35,8 +36,8 @@ use crate::server::extend_policy::{ExtendPolicyReq, RequestKind};
 use crate::server::{CompiledCommandSet, HandlerBackend};
 use bytes::Bytes;
 use commands::{
-    Cd, Commands, EXIT_FAILURE, EXIT_NOT_ALLOWED, EXIT_NOT_FOUND, Line, PWD_GONE, exec_string,
-    expand_tilde, in_become, job_builtin, sh_quote,
+    Cd, Commands, EXIT_FAILURE, EXIT_NOT_ALLOWED, EXIT_NOT_FOUND, Line, PWD_GONE, Refusal,
+    exec_string, expand_tilde, in_become, job_builtin, sh_quote, switch_refusal,
 };
 use crossterm::event::SenderWriter;
 use log::{debug, warn};
@@ -259,6 +260,9 @@ struct Visit {
     /// The directory the client was in when the mode was entered, put back
     /// on the way out.
     saved_pwd: Option<String>,
+    /// On a target running a network operating system: its pager was turned
+    /// off for this visit, before the first line.
+    pager_off: bool,
 }
 
 impl Visit {
@@ -463,7 +467,18 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             as_user: None,
             binding_home: String::new(),
             saved_pwd: None,
+            pager_off: false,
         };
+        // A target running a network operating system has no directory to
+        // land in and no login shell to read: there is nothing to probe, and
+        // the visit starts as it is.
+        if visit.target.kind.is_network_os() {
+            debug!(
+                "[{}] {} entered: a {:?}, no entry probe",
+                self.handler_id, visit.label, visit.target.kind
+            );
+            return self.entered(editor, &mut visit, commands).await;
+        }
         let (landed, stderr) = match self.land(&mut visit).await {
             Ok(landed) => landed,
             Err(e) => {
@@ -535,16 +550,28 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
         visit.pwd = home.clone();
         visit.binding_home = home.clone();
         visit.oldpwd = home;
+
+        self.entered(editor, &mut visit, commands).await
+    }
+
+    /// A visit that is in: logged, recorded, and at its prompt until the
+    /// user leaves.
+    async fn entered(
+        &mut self,
+        editor: &mut Editor,
+        visit: &mut Visit,
+        commands: Commands,
+    ) -> Result<(), AppError> {
         warn_duplicates(self.handler_id, &visit.label, &commands);
         self.log
             .record(Audit::CommandShell {
                 target: visit.label.clone(),
             })
             .await;
-        self.start_recording(&visit).await?;
-        self.say(tr.ls_entered).await?;
+        self.start_recording(visit).await?;
+        self.say(self.tr.ls_entered).await?;
 
-        let result = self.visit_loop(editor, &mut visit, commands).await;
+        let result = self.visit_loop(editor, visit, commands).await;
         self.finish_recording().await;
         result
     }
@@ -572,7 +599,13 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                     visit.last_status
                 )
             };
-            let Some(line) = editor.read_line(prompt, commands.completions()).await else {
+            let on_switch = visit.target.kind.is_network_os();
+            let words = if on_switch {
+                commands.completions_on_switch()
+            } else {
+                commands.completions()
+            };
+            let Some(line) = editor.read_line(prompt, words).await else {
                 // Ctrl-D is `exit`: in a mode, back to the binding user;
                 // at the binding prompt, out of the target.
                 if visit.as_user.is_some() {
@@ -591,6 +624,22 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             let line = line.trim();
             match commands.parse(line, &visit.pwd, visit.as_user.as_deref()) {
                 Ok(parsed) => {
+                    // On a switch, `cd`, `become`, chains and the commands
+                    // written for a host's shell are refused after parsing,
+                    // so the line is well-formed before it is turned down.
+                    if let Some(what) = on_switch.then(|| switch_refusal(&parsed)).flatten() {
+                        let refusal = Refusal::NotOnSwitch(what);
+                        visit.last_status = refusal.code();
+                        self.say(&refusal.message(self.tr)).await?;
+                        self.log
+                            .record(Audit::CommandDenied {
+                                target: visit.label.clone(),
+                                line: line.to_owned(),
+                                reason: refusal.reason(),
+                            })
+                            .await;
+                        continue;
+                    }
                     // An empty line keeps the last code, as a shell keeps
                     // `$?`; every other line starts clean, and what fails
                     // on it sets its own.
@@ -651,6 +700,10 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 }
             }
             Line::Help(None) => {
+                if visit.target.kind.is_network_os() {
+                    self.say_lines(&commands.help_on_switch(tr)).await?;
+                    return Ok(Next::Stay);
+                }
                 // What `exit` does follows the mode.
                 let exit_row = if visit.as_user.is_some() {
                     fill!(tr.ls_help_exit_back, user = visit.binding.secret_user)
@@ -678,12 +731,21 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 // the operators as typed. The `|| exit 125` makes a working
                 // directory that no longer exists tell its own story,
                 // instead of failing the command with a bare 1.
-                let command = exec_string(
-                    &visit.pwd,
-                    &run.command_line(),
-                    visit.as_user.as_deref(),
-                    visit.method(),
-                );
+                let on_switch = visit.target.kind.is_network_os();
+                let command = if on_switch {
+                    switch_exec(visit.target.kind, &run.command_line())
+                } else {
+                    exec_string(
+                        &visit.pwd,
+                        &run.command_line(),
+                        visit.as_user.as_deref(),
+                        visit.method(),
+                    )
+                };
+                if on_switch && !visit.pager_off {
+                    self.turn_off_the_pager(visit).await;
+                    visit.pager_off = true;
+                }
                 let channel = match self.open(visit).await {
                     Ok(ch) => ch,
                     Err(e) => {
@@ -1126,6 +1188,39 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
         Ok((landing(&outcome, &stdout), stderr))
     }
 
+    /// Turn off the pager of a target running a network operating system,
+    /// once per visit, on its own channel. Whatever it answers, the lines
+    /// run after it: a device that keeps paging stalls until the command
+    /// timeout, which is the user's to see.
+    async fn turn_off_the_pager(&self, visit: &mut Visit) {
+        let Some(off) = pager_off(visit.target.kind) else {
+            return;
+        };
+        let channel = match self.open(visit).await {
+            Ok(ch) => ch,
+            Err(e) => {
+                warn!(
+                    "[{}] Cannot turn off the pager on {}: {}",
+                    self.handler_id, visit.label, e
+                );
+                return;
+            }
+        };
+        match run::query(channel, off).await {
+            Ok((outcome, stdout, _)) => debug!(
+                "[{}] {} answered {off:?} with {:?}: {}",
+                self.handler_id,
+                visit.label,
+                outcome,
+                String::from_utf8_lossy(&stdout).trim()
+            ),
+            Err(e) => warn!(
+                "[{}] Cannot turn off the pager on {}: {}",
+                self.handler_id, visit.label, e
+            ),
+        }
+    }
+
     /// [`Self::ask`] for the switch probe ([`SWITCH`], inside the become):
     /// what the become user's environment answered, its stderr when it did
     /// not answer a directory, or nothing in time.
@@ -1272,6 +1367,28 @@ fn runs_lines(shell: Option<&str>) -> bool {
     })
 }
 
+/// What a target running a network operating system is told once before
+/// its lines, so output is not held by a pager waiting on a key the limited
+/// shell never sends. `None` where nothing is needed: Junos does not page a
+/// non-interactive command (and each line gets its own `| no-more` anyway).
+fn pager_off(kind: TargetKind) -> Option<&'static str> {
+    match kind {
+        TargetKind::CiscoIos => Some("terminal length 0"),
+        TargetKind::HuaweiVrp | TargetKind::H3cComware => Some("screen-length disable"),
+        TargetKind::JuniperJunos | TargetKind::Linux => None,
+    }
+}
+
+/// What one line runs as on a target running a network operating system:
+/// the command line alone — no `cd`, no shell, the device runs it in its
+/// own CLI — with the vendor's own way of keeping the output whole.
+fn switch_exec(kind: TargetKind, line: &str) -> String {
+    match kind {
+        TargetKind::JuniperJunos => format!("{line} | no-more"),
+        _ => line.to_owned(),
+    }
+}
+
 /// `cd -- '<dir>' && pwd -P`: how the shell asks the target whether a
 /// directory still exists.
 fn cd_check(dir: &str) -> String {
@@ -1359,4 +1476,42 @@ fn add_menu_keybindings(keybindings: &mut Keybindings) {
         KeyCode::BackTab,
         ReedlineEvent::MenuPrevious,
     );
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each vendor's pager command, and the one that needs none.
+    #[test]
+    fn pager_off_by_class() {
+        assert_eq!(pager_off(TargetKind::CiscoIos), Some("terminal length 0"));
+        assert_eq!(
+            pager_off(TargetKind::HuaweiVrp),
+            Some("screen-length disable")
+        );
+        assert_eq!(
+            pager_off(TargetKind::H3cComware),
+            Some("screen-length disable")
+        );
+        assert_eq!(pager_off(TargetKind::JuniperJunos), None);
+        assert_eq!(pager_off(TargetKind::Linux), None);
+    }
+
+    /// A line runs bare on every switch but Junos, which keeps its output
+    /// whole with `| no-more`.
+    #[test]
+    fn switch_exec_by_class() {
+        for kind in [
+            TargetKind::Linux,
+            TargetKind::CiscoIos,
+            TargetKind::HuaweiVrp,
+            TargetKind::H3cComware,
+        ] {
+            assert_eq!(switch_exec(kind, "show version"), "show version");
+        }
+        assert_eq!(
+            switch_exec(TargetKind::JuniperJunos, "show version"),
+            "show version | no-more"
+        );
+    }
 }

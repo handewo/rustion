@@ -5,6 +5,7 @@
 use super::commands::{in_become, sh_quote};
 use super::run::{self, CommandInput, Job, Outcome, ShellInput, Terminal};
 use super::{PROBE, SWITCH};
+use crate::database::entity::target::TargetKind;
 use crate::database::models::BecomeMethod;
 use bytes::Bytes;
 use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
@@ -50,6 +51,10 @@ struct Target {
     /// When set, the entry probe fails with this on stderr instead of
     /// answering: the words a login left behind.
     entry_failure: Arc<Mutex<Option<String>>>,
+    /// What the target is; `None` is a Linux host. A target running a
+    /// network operating system answers every exec with its own words and
+    /// exit 0, the pager commands with silence, and hangs on `hang`.
+    kind: Arc<Mutex<Option<TargetKind>>>,
 }
 
 impl Target {
@@ -176,6 +181,20 @@ impl ru_server::Handler for Target {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let cmd = String::from_utf8_lossy(data).into_owned();
+        let kind = self.kind.lock().unwrap().or(Some(TargetKind::Linux));
+        if kind.is_some_and(|k| k.is_network_os()) {
+            let kind = kind.unwrap();
+            self.push(Ev::Exec(cmd.clone()));
+            session.channel_success(channel)?;
+            if cmd == "hang" {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                return session.close(channel);
+            }
+            if super::pager_off(kind) != Some(cmd.as_str()) {
+                session.data(channel, Bytes::from(format!("{}\n", cmd)))?;
+            }
+            return finish(session, channel, 0);
+        }
         // A test can make the target answer the shell's own queries more
         // slowly than their timeout (50ms under the test harness), which
         // is indistinguishable from a target that does not answer at all.
@@ -793,6 +812,7 @@ mod through_the_bastion {
     use crate::config::Config;
     use crate::database::Uuid;
     use crate::database::common::InternalUuids;
+    use crate::database::entity::target::TargetKind;
     use crate::database::entity::{
         casbin_name, casbin_rule, command_set, secret, target, target_secret,
     };
@@ -862,6 +882,30 @@ mod through_the_bastion {
         config: &str,
         method: Option<BecomeMethod>,
     ) -> (String, Target) {
+        target_as(server, f, user, config, method, TargetKind::Linux).await
+    }
+
+    /// The set granted on a switch: one command that runs anywhere, and the
+    /// host-only kinds the shell must turn down.
+    const SWITCH_CONFIG: &str = r#"{"commands":[
+        {"alias":"ver","exec":"show version","description":"Shows the version"},
+        {"alias":"df","exec":"/usr/bin/df -h","description":"Disk usage","pipeout":true},
+        {"alias":"grep","exec":"/usr/bin/grep {{args}}","argsList":["{{name:PATTERN}}"],"pipein":true,"description":"Filters lines"},
+        {"alias":"ping","exec":"/bin/ping {{args}}","argsList":["{{name:HOST}}"],"stdin":true,"description":"Pings"},
+        {"alias":"top","exec":"/bin/top","pty":true,"description":"Top"},
+        {"alias":"becomes","exec":"/usr/bin/id","become":["oper"],"description":"Ids"},
+        {"alias":"hang","exec":"hang","description":"Hangs"}
+    ]}"#;
+
+    /// [`target_with`] on a target of the given class.
+    async fn target_as(
+        server: &BastionServer,
+        f: &fixture::Fixture,
+        user: Uuid,
+        config: &str,
+        method: Option<BecomeMethod>,
+        kind: TargetKind,
+    ) -> (String, Target) {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
         let public = key.public_key().to_openssh().expect("openssh key");
         let config_key = Arc::new(ru_server::Config {
@@ -875,6 +919,9 @@ mod through_the_bastion {
                 [("oper".to_owned(), "/home/oper".to_owned())]
                     .into_iter()
                     .collect(),
+            )),
+            kind: Arc::new(std::sync::Mutex::new(
+                (kind != TargetKind::Linux).then_some(kind),
             )),
             ..Default::default()
         };
@@ -897,6 +944,7 @@ mod through_the_bastion {
                 hostname: Set("127.0.0.1".into()),
                 port: Set(port as i32),
                 server_public_key: Set(public),
+                kind: Set(kind),
                 is_active: Set(true),
                 updated_by: Set(f.admin_id),
                 ..Default::default()
@@ -1148,6 +1196,15 @@ mod through_the_bastion {
             tokio::time::timeout(Duration::from_secs(10), wait)
                 .await
                 .unwrap_or_else(|_| panic!("no exit status; screen:\n{}", self.text))
+        }
+
+        /// Wait for a fresh `prompt`, then let the shell settle before the
+        /// next line: one typed against a repaint of the old prompt is read
+        /// by whatever is running.
+        async fn at_prompt(&mut self, prompt: &str) {
+            self.text.clear();
+            self.until(prompt).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
         async fn type_line(&mut self, line: &str) {
@@ -2805,5 +2862,177 @@ mod through_the_bastion {
         a.type_line("exit").await;
         a.until_closed().await;
         assert_eq!(execs(&fake), [PROBE.to_owned(), PROBE.to_owned()]);
+    }
+
+    /// A Cisco target is entered without the entry probe, its pager is
+    /// turned off once, and every line runs bare — no `cd`, no shell. What
+    /// needs a host — `cd`, `pwd`, `become`, a chain, a command with a pipe
+    /// flag, a pty, `stdin` or a become list — is refused on the bastion
+    /// with its own row, and never reaches the device.
+    #[tokio::test]
+    async fn a_cisco_switch_is_entered_without_a_probe_and_runs_bare_lines() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) =
+            target_as(&server, f, luka, SWITCH_CONFIG, None, TargetKind::CiscoIos).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let prompt = format!("root@{target}\x1b[96m> ");
+        a.until(&prompt).await;
+        // In, and nothing was asked of the device yet.
+        assert_eq!(execs(&fake), Vec::<String>::new());
+
+        a.type_line("help").await;
+        a.until("rjobs").await;
+        a.until(&prompt).await;
+        assert!(!a.text.contains("Change directory"), "{}", a.text);
+        assert!(!a.text.contains("Switch to USER"), "{}", a.text);
+
+        a.type_line("ver").await;
+        a.until("show version\r\n").await;
+        // The row is written once the run is over, before the next prompt:
+        // typing before then hands the line to the running command.
+        run_rows(&mut server, luka, 1).await;
+        a.text.clear();
+        a.at_prompt(&prompt).await;
+        a.type_line("ver").await;
+        a.until("show version\r\n").await;
+        let rows = run_rows(&mut server, luka, 2).await;
+        a.text.clear();
+        a.until(&prompt).await;
+        // The pager, once; then each line as it is.
+        assert_eq!(
+            execs(&fake),
+            ["terminal length 0", "show version", "show version"]
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter()
+                .all(|r| r.contains("\"command\":\"show version\"")),
+            "{rows:?}"
+        );
+
+        // Refused here: code 2 in the prompt, nothing sent.
+        for (line, what) in [
+            ("cd /tmp", "cd"),
+            ("cd", "cd"),
+            ("pwd", "pwd"),
+            ("become", "become"),
+            ("help become", "become"),
+            ("df | grep home", "|"),
+            ("df && ver", "&&"),
+            ("df || ver", "||"),
+            ("df", "df"),
+            ("ping 10.0.0.1", "ping"),
+            ("top", "top"),
+        ] {
+            let before = execs(&fake).len();
+            a.type_line(line).await;
+            a.until(&format!("Not on a switch: {what}")).await;
+            a.until("\x1b[91m[2]\x1b[96m> ").await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let row = denied_row(&mut server, luka, line).await;
+            assert!(
+                row.contains("\"reason\":\"not_on_switch\""),
+                "{line}: {row}"
+            );
+            assert_eq!(execs(&fake).len(), before, "{line}: {:?}", execs(&fake));
+        }
+        // A become list is refused by the reading before the switch is asked.
+        a.type_line("becomes").await;
+        a.until("becomes: runs as oper").await;
+        a.until("\x1b[91m[126]\x1b[96m> ").await;
+        assert_eq!(
+            execs(&fake).len(),
+            3,
+            "a refused line reached the device: {:?}",
+            execs(&fake)
+        );
+    }
+
+    /// Junos pages nothing before a command, and each line carries `| no-more`.
+    #[tokio::test]
+    async fn a_junos_line_carries_no_more() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) = target_as(
+            &server,
+            f,
+            luka,
+            SWITCH_CONFIG,
+            None,
+            TargetKind::JuniperJunos,
+        )
+        .await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let prompt = format!("root@{target}\x1b[96m> ");
+        a.at_prompt(&prompt).await;
+        a.type_line("ver").await;
+        a.until("show version | no-more\r\n").await;
+        a.until(&prompt).await;
+        assert_eq!(execs(&fake), ["show version | no-more"]);
+    }
+
+    /// The job table works on a switch: a hanging line is listed and stopped
+    /// from a second session, and its row says so.
+    #[tokio::test]
+    async fn a_hanging_switch_command_is_listed_and_killed() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) =
+            target_as(&server, f, luka, SWITCH_CONFIG, None, TargetKind::HuaweiVrp).await;
+        server.reload_policies().await.unwrap();
+
+        let mut a = connect_shell(&mut server).await;
+        a.until("> ").await;
+        a.type_line(&target).await;
+        let prompt = format!("root@{target}\x1b[96m> ");
+        a.at_prompt(&prompt).await;
+        a.type_line("hang").await;
+        // The pager first, then the line: the job is listed once it runs.
+        let hang = async {
+            while execs(&fake).last().map(String::as_str) != Some("hang") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), hang)
+            .await
+            .expect("the line reached the device");
+
+        let mut b = connect_shell(&mut server).await;
+        b.until("> ").await;
+        b.type_line("rjobs").await;
+        b.until("hang").await;
+        b.type_line("rkill 1").await;
+        a.until("Stopped").await;
+        a.until(&prompt).await;
+        assert_eq!(execs(&fake), ["screen-length disable", "hang"]);
+        let row = ran_row(&mut server, luka, "hang").await;
+        assert!(row.contains("\"killed\":true"), "{row}");
     }
 }

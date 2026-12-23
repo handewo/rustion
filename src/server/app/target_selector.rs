@@ -410,6 +410,7 @@ mod tests {
     use crate::config::Config;
     use crate::database::Uuid;
     use crate::database::common::InternalUuids;
+    use crate::database::entity::target::TargetKind;
     use crate::database::entity::{casbin_name, casbin_rule, secret, target, target_secret};
     use crate::database::fixture::{self, LUKA, PASSWORD};
     use crate::database::models::{NamePtype, Ptype};
@@ -474,6 +475,7 @@ mod tests {
                     hostname: Set("127.0.0.1".into()),
                     port: Set(1),
                     server_public_key: Set(String::new()),
+                    kind: Set(TargetKind::Linux),
                     is_active: Set(true),
                     updated_by: Set(f.admin_id),
                     ..Default::default()

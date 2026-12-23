@@ -17,6 +17,8 @@ use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(test)]
+use uuid::Uuid;
 
 /// Whatever a connection to a target — direct or through a proxy — runs over.
 pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -28,20 +30,7 @@ impl Target {
         client_id: String,
         proxy: Option<Pin<Box<dyn Stream>>>,
     ) -> Result<ru_client::Handle<Self>, ServerError> {
-        let pub_key =
-            PublicKey::from_openssh(&self.server_public_key).map_err(russh::keys::Error::from)?;
-        let preferred = if let Ok(algo) = Algorithm::new(pub_key.algorithm().as_str()) {
-            debug!(
-                "Preferred key: {} from target: {}({})",
-                algo, self.name, self.id
-            );
-            Preferred {
-                key: Cow::Owned(vec![algo]),
-                ..<_>::default()
-            }
-        } else {
-            Preferred::default()
-        };
+        let preferred = self.preferred();
 
         let config = Arc::new(russh::client::Config {
             client_id: SshId::Standard(Cow::Owned(client_id)),
@@ -53,6 +42,44 @@ impl Target {
             Some(p) => ru_client::connect_stream(config, p, self).await,
             None => ru_client::connect(config, (self.hostname.clone(), self.port), self).await,
         }
+    }
+}
+
+/// The algorithms offered to a target.
+///
+/// The host key's own algorithm comes first, as before. A target running a
+/// network operating system also offers `hmac-sha1` — plain and
+/// `etm@openssh.com` — *after* the defaults, so a device with a better MAC
+/// still picks it and only an old one falls back. Those devices pair it with
+/// `aes…-ctr`; the default AEAD ciphers never negotiate a MAC at all.
+fn preferred_for(target: &Target) -> Preferred {
+    let mut preferred = if let Ok(pub_key) = PublicKey::from_openssh(&target.server_public_key) {
+        if let Ok(algo) = Algorithm::new(pub_key.algorithm().as_str()) {
+            debug!(
+                "Preferred key: {} from target: {}({})",
+                algo, target.name, target.id
+            );
+            Preferred {
+                key: Cow::Owned(vec![algo]),
+                ..<_>::default()
+            }
+        } else {
+            Preferred::default()
+        }
+    } else {
+        Preferred::default()
+    };
+    if target.kind.is_network_os() {
+        let mut mac = preferred.mac.to_vec();
+        mac.extend_from_slice(&[russh::mac::HMAC_SHA1_ETM, russh::mac::HMAC_SHA1]);
+        preferred.mac = Cow::Owned(mac);
+    }
+    preferred
+}
+
+impl Target {
+    fn preferred(&self) -> Preferred {
+        preferred_for(self)
     }
 }
 
@@ -74,5 +101,53 @@ impl ru_client::Handler for Target {
             server_public_key.public_key().to_string()
         );
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::entity::target::TargetKind;
+
+    fn target(kind: TargetKind) -> Target {
+        let mut t = Target::new(Uuid::now_v7());
+        t.kind = kind;
+        t
+    }
+
+    fn macs(kind: TargetKind) -> Vec<russh::mac::Name> {
+        preferred_for(&target(kind)).mac.to_vec()
+    }
+
+    fn names(macs: &[russh::mac::Name]) -> Vec<&str> {
+        macs.iter().map(|m| m.as_ref()).collect()
+    }
+
+    /// A Linux host — SONiC among them — offers exactly what it did.
+    #[test]
+    fn a_host_offers_the_default_macs() {
+        assert_eq!(macs(TargetKind::Linux), Preferred::default().mac.to_vec());
+    }
+
+    /// A switch offers hmac-sha1 too, last: better MACs are still preferred.
+    #[test]
+    fn a_switch_offers_hmac_sha1_after_the_defaults() {
+        let defaults = Preferred::default().mac.to_vec();
+        let default_names = names(&defaults);
+        for kind in [
+            TargetKind::CiscoIos,
+            TargetKind::HuaweiVrp,
+            TargetKind::H3cComware,
+            TargetKind::JuniperJunos,
+        ] {
+            let macs = macs(kind);
+            assert_eq!(macs.len(), defaults.len() + 2, "{kind:?}");
+            assert_eq!(names(&macs[..defaults.len()]), default_names, "{kind:?}");
+            assert_eq!(
+                names(&macs[defaults.len()..]),
+                ["hmac-sha1-etm@openssh.com", "hmac-sha1"],
+                "{kind:?}"
+            );
+        }
     }
 }

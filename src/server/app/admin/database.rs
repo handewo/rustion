@@ -380,6 +380,13 @@ impl TableData {
                     .max()
                     .unwrap_or(0)
                     .max(5);
+                let kind_len = data
+                    .iter()
+                    .map(|v| v.kind.as_str())
+                    .map(UnicodeWidthStr::width)
+                    .max()
+                    .unwrap_or(0)
+                    .max(4);
                 let server_public_key_len = data
                     .iter()
                     .map(|v| v.print_server_key().len())
@@ -399,6 +406,7 @@ impl TableData {
                     Constraint::Length(name_len as u16),
                     Constraint::Length(hostname_len as u16),
                     Constraint::Length(5),
+                    Constraint::Length(kind_len as u16),
                     Constraint::Length(server_public_key_len as u16),
                     Constraint::Length(desc_len as u16),
                     Constraint::Length(proxy_len as u16),
@@ -658,6 +666,7 @@ impl crate::server::widgets::TableData for TableData {
                     "name",
                     "hostname",
                     "port",
+                    "kind",
                     "server_public_key",
                     "description",
                     "proxy",

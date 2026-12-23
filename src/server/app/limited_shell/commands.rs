@@ -15,6 +15,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The built-ins, with the usage line help shows for each.
+/// The built-ins only a host has: they work on a directory, or by switching
+/// to a user through `su`/`sudo`. A target running a network operating
+/// system has the rest — `help`, `rjobs`, `rkill`, `exit`.
+const HOST_ONLY_BUILTINS: [&str; 3] = ["cd", "pwd", "become"];
+
+fn is_host_only_builtin(usage: &str) -> bool {
+    let name = usage.split(' ').next().unwrap_or("");
+    HOST_ONLY_BUILTINS.contains(&name)
+}
+
 const BUILTINS: [(&str, &str); 7] = [
     ("help", "help [COMMAND]"),
     ("cd", "cd [DIR]"),
@@ -166,6 +176,11 @@ pub(crate) enum Refusal {
     Duplicate(String),
     /// A built-in typed with arguments it does not take: its usage line.
     Usage(&'static str),
+    /// Typed on a target running a network operating system, which has
+    /// neither the directory, the users nor the shell the line needs: what
+    /// was typed — `cd`, `become`, `|`, or the alias whose command needs a
+    /// pty, a pipe, `stdin` or another user.
+    NotOnSwitch(String),
 }
 
 /// The exit codes a refusal leaves in the prompt, on the scale a shell
@@ -195,6 +210,7 @@ pub(crate) enum DenyReason {
     NotAsUser,
     BecomeNotAllowed,
     BecomeBlocked,
+    NotOnSwitch,
 }
 
 impl DenyReason {
@@ -214,6 +230,7 @@ impl DenyReason {
             DenyReason::NotAsUser => tr.r_not_as_user,
             DenyReason::BecomeNotAllowed => tr.r_become_not_allowed,
             DenyReason::BecomeBlocked => tr.r_become_blocked,
+            DenyReason::NotOnSwitch => tr.r_not_on_switch,
         }
     }
 }
@@ -234,6 +251,7 @@ impl Refusal {
             },
             Refusal::Duplicate(_) => DenyReason::DuplicateAlias,
             Refusal::Usage(_) => DenyReason::BadUsage,
+            Refusal::NotOnSwitch(_) => DenyReason::NotOnSwitch,
         }
     }
 
@@ -250,7 +268,7 @@ impl Refusal {
                 _ => EXIT_NOT_ALLOWED,
             },
             Refusal::Duplicate(_) => EXIT_NOT_ALLOWED,
-            Refusal::Usage(_) => EXIT_BAD_LINE,
+            Refusal::Usage(_) | Refusal::NotOnSwitch(_) => EXIT_BAD_LINE,
         }
     }
 
@@ -301,7 +319,39 @@ impl Refusal {
             Refusal::Rejected { .. } => fill!(tr.ls_refused, reason = self.reason().text(tr)),
             Refusal::Duplicate(alias) => fill!(tr.ls_duplicate_alias, name = alias),
             Refusal::Usage(usage) => fill!(tr.ls_usage_is, usage = usage),
+            Refusal::NotOnSwitch(what) => fill!(tr.ls_not_on_switch, what = what),
         }
+    }
+}
+
+/// Why a target running a network operating system refuses a line that
+/// parsed: what was typed and does not apply there, or `None` when the
+/// line runs as it is.
+///
+/// `cd`, `pwd` and `become` need a directory or a POSIX user. A chain
+/// needs `|`, `&&` or `||` to be shell operators, which a switch's CLI
+/// reads as its own words. A command with a `pty`, `stdin`, a pipe flag or
+/// a `become` list was written for a host's shell: it is refused by its
+/// alias, since it is the set's entry — not the line — that does not fit.
+pub(crate) fn switch_refusal(line: &Line) -> Option<String> {
+    match line {
+        Line::Cd(_) => Some("cd".to_owned()),
+        Line::Pwd => Some("pwd".to_owned()),
+        Line::Become(_) => Some("become".to_owned()),
+        Line::Help(alias) if alias.as_deref() == Some("become") => Some("become".to_owned()),
+        Line::Run(chain) => {
+            if let Some(op) = chain.commands.iter().find_map(|(op, _)| *op) {
+                return Some(op.as_str().to_owned());
+            }
+            let approved = &chain.first().approved;
+            let unfit = approved.pty
+                || approved.stdin
+                || approved.pipein
+                || approved.pipeout
+                || !approved.becomes.is_empty();
+            unfit.then(|| chain.first().alias.clone())
+        }
+        Line::Empty | Line::Help(_) | Line::Jobs | Line::Kill(_) | Line::Exit => None,
     }
 }
 
@@ -348,6 +398,14 @@ impl Commands {
             .keys()
             .cloned()
             .chain(BUILTINS.iter().map(|(name, _)| name.to_string()))
+            .collect()
+    }
+
+    /// [`Self::completions`] without the built-ins a switch does not have.
+    pub(crate) fn completions_on_switch(&self) -> Vec<String> {
+        self.completions()
+            .into_iter()
+            .filter(|name| !is_host_only_builtin(name))
             .collect()
     }
 
@@ -548,6 +606,17 @@ impl Commands {
     /// where `cd` may go. `exit_row` is what the `exit` built-in does here:
     /// the visit's own text at the plain prompt, `Back to USER` in a mode.
     pub(crate) fn help(&self, tr: &Strings, exit_row: &str) -> Vec<String> {
+        self.help_rows(tr, exit_row, false)
+    }
+
+    /// `help` on a target running a network operating system: the commands,
+    /// then only the built-ins a switch has — no `cd`, `pwd` or `become`, no
+    /// directory allowlist, no pipeline hint; none of them apply there.
+    pub(crate) fn help_on_switch(&self, tr: &Strings) -> Vec<String> {
+        self.help_rows(tr, tr.ls_help_exit, true)
+    }
+
+    fn help_rows(&self, tr: &Strings, exit_row: &str, on_switch: bool) -> Vec<String> {
         let mut rows: Vec<(String, String)> = self
             .owner
             .iter()
@@ -574,6 +643,7 @@ impl Commands {
                 };
                 (usage.to_string(), description.to_owned())
             })
+            .filter(|(usage, _)| !on_switch || !is_host_only_builtin(usage))
             .collect();
         let width = rows
             .iter()
@@ -599,6 +669,9 @@ impl Commands {
         out.push(String::new());
         out.push(tr.ls_builtins.to_owned());
         out.extend(builtins.iter().map(row));
+        if on_switch {
+            return out;
+        }
         let mut cd: Vec<&str> = self
             .sets
             .iter()
@@ -1705,5 +1778,71 @@ mod tests {
             plain.become_help(tr(), Some(BecomeMethod::Sudo)),
             ["become [USER]", "", "No command here runs as another user"]
         );
+    }
+
+    /// What a target running a network operating system turns down: the
+    /// built-ins that need a directory or a POSIX user, chains, and the
+    /// commands written for a host's shell — by the alias, since it is the
+    /// set's entry that does not fit. Everything else runs as it is.
+    #[test]
+    fn a_switch_refuses_what_needs_a_host() {
+        let c = Commands::new(vec![ops()], "root");
+        let refused = |line| switch_refusal(&c.parse(line, "/", None).unwrap());
+        assert_eq!(refused("cd"), Some("cd".to_owned()));
+        assert_eq!(refused("cd /var/log"), Some("cd".to_owned()));
+        assert_eq!(refused("pwd"), Some("pwd".to_owned()));
+        assert_eq!(refused("become"), Some("become".to_owned()));
+        assert_eq!(refused("help become"), Some("become".to_owned()));
+        assert_eq!(refused("cat x | sort -n"), Some("|".to_owned()));
+        assert_eq!(refused("htop && cat /etc/passwd"), Some("&&".to_owned()));
+        assert_eq!(refused("htop || cat /etc/passwd"), Some("||".to_owned()));
+        // A `pipeout` flag, a pty, `stdin`, a become list. (`pipein` alone is
+        // already refused by the reading, before any of this.)
+        assert_eq!(refused("htop"), Some("htop".to_owned()));
+        assert_eq!(refused("sdu /tmp"), Some("sdu".to_owned()));
+        for line in ["", "help", "help sort", "rjobs", "rkill 1", "exit"] {
+            assert_eq!(refused(line), None, "{line}");
+        }
+        // The refusal: code 2, its own stored reason, and what was typed.
+        let refusal = Refusal::NotOnSwitch("|".to_owned());
+        assert_eq!(refusal.code(), EXIT_BAD_LINE);
+        assert_eq!(refusal.reason(), DenyReason::NotOnSwitch);
+        assert_eq!(
+            refusal.message(tr()),
+            crate::fill!(tr().ls_not_on_switch, what = "|")
+        );
+    }
+
+    /// `help` and completion on a switch leave out `cd`, `pwd` and `become`,
+    /// the directory allowlist and the pipeline hint.
+    #[test]
+    fn help_on_a_switch_lists_only_what_it_has() {
+        let c = Commands::new(vec![ops()], "root");
+        let lines = c.help_on_switch(tr()).join("\n");
+        for absent in [
+            "cd ",
+            "pwd ",
+            "become ",
+            tr().ls_cd_allowed,
+            tr().ls_pipe_hint,
+        ] {
+            assert!(!lines.contains(absent), "{absent:?} listed: {lines}");
+        }
+        for present in ["help ", "rjobs", "rkill", "exit ", "sort"] {
+            assert!(lines.contains(present), "{present:?} missing: {lines}");
+        }
+        let words = c.completions_on_switch();
+        for absent in ["cd", "pwd", "become"] {
+            assert!(!words.contains(&absent.to_string()), "{absent:?} completed");
+        }
+        for present in ["help", "rjobs", "rkill", "exit", "sort"] {
+            assert!(
+                words.contains(&present.to_string()),
+                "{present:?} not completed"
+            );
+        }
+        // A host's help still has all of it.
+        let host = c.help(tr(), tr().ls_help_exit).join("\n");
+        assert!(host.contains("cd ") && host.contains(tr().ls_pipe_hint));
     }
 }

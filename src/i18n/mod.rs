@@ -378,6 +378,12 @@ strings! {
     field_server_public_key,
     field_description,
     field_proxy,
+    field_kind,
+    kind_linux,
+    kind_cisco_ios,
+    kind_huawei_vrp,
+    kind_h3c_comware,
+    kind_junos,
     field_secret_user,
     field_password,
     field_private_key,
@@ -706,6 +712,7 @@ strings! {
     /// `{user}`
     ls_become_none,
     ls_become_blocked,
+    ls_not_on_switch,
     /// `{user}`
     ls_become_failed,
     /// `{user}`, `{shell}`
@@ -721,6 +728,7 @@ strings! {
     r_not_as_user,
     r_become_not_allowed,
     r_become_blocked,
+    r_not_on_switch,
     /// `{secret}`, `{target}`, `{method}`
     a_become_method,
     tab_options,

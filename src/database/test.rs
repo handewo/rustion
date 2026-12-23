@@ -9,6 +9,7 @@
 use crate::database::common::{
     ACT_EXEC, ACT_LOGIN, ACT_SHELL, INTERNAL_ACTIONS, OBJ_ADMIN, OBJ_LOGIN, OBJ_PLAYER,
 };
+use crate::database::entity::target::TargetKind;
 use crate::database::entity::{
     casbin_name, casbin_rule as casbin_rule_entity, command_history, command_set, event_log,
     secret, session_recording, target as target_entity, target_secret as target_secret_entity,
@@ -537,6 +538,7 @@ async fn target_writes_and_the_binding_cascade() {
             server_public_key: Set(HOST_PUBLIC_KEY.to_string()),
             description: Set(None),
             proxy: Set(None),
+            kind: Set(TargetKind::Linux),
             is_active: Set(true),
             updated_by: Set(f.admin_id),
             ..Default::default()
@@ -545,6 +547,26 @@ async fn target_writes_and_the_binding_cascade() {
         .unwrap();
     assert_eq!(created.name, "pluto");
     assert_eq!(created.port, 2022);
+    assert_eq!(created.kind, TargetKind::Linux);
+
+    // The column is NOT NULL: a row always has a class, so the app never
+    // reads a missing one. SQLite's `pragma_table_info` is the fixture's
+    // backend's way of asking.
+    use sea_orm::{FromQueryResult, Statement};
+    let conn = sea_orm::Database::connect(&db.url).await.unwrap();
+    #[derive(FromQueryResult)]
+    struct Raw {
+        notnull: i32,
+    }
+    let raw = Raw::find_by_statement(Statement::from_string(
+        conn.get_database_backend(),
+        "SELECT \"notnull\" FROM pragma_table_info('target') WHERE name = 'kind'",
+    ))
+    .one(&conn)
+    .await
+    .unwrap()
+    .expect("the kind column");
+    assert_eq!(raw.notnull, 1, "kind is nullable");
     assert_ne!(created.updated_at, 0, "the create stamps updated_at");
 
     let renamed = repo
@@ -558,6 +580,33 @@ async fn target_writes_and_the_binding_cascade() {
     assert_eq!(renamed.port, 2200);
     assert_eq!(renamed.hostname, "pluto.fixture.test", "hostname clobbered");
     assert_eq!(renamed.server_public_key, HOST_PUBLIC_KEY);
+    assert_eq!(
+        renamed.kind,
+        TargetKind::Linux,
+        "an untouched kind stays Linux"
+    );
+
+    // Every class round-trips through the integer column.
+    for kind in [
+        TargetKind::CiscoIos,
+        TargetKind::HuaweiVrp,
+        TargetKind::H3cComware,
+        TargetKind::JuniperJunos,
+    ] {
+        let updated = repo
+            .update_target(target_entity::ActiveModel {
+                id: Unchanged(id),
+                kind: Set(kind),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated.kind, kind);
+        assert_eq!(
+            repo.get_target_by_id(id, true).await.unwrap().unwrap().kind,
+            kind
+        );
+    }
 
     // `target_secret` has a real cascading foreign key; the `casbin_rule`
     // rows that name the bindings are deleted by `delete_target` itself.

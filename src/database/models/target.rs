@@ -1,3 +1,4 @@
+use crate::database::entity::target::TargetKind;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -11,6 +12,9 @@ pub struct Target {
     pub server_public_key: String,
     pub description: Option<String>,
     pub proxy: Option<String>,
+    /// The target's class. Never `None`: a row from before the column reads as
+    /// [`TargetKind::Linux`].
+    pub kind: TargetKind,
     pub is_active: bool,
     pub updated_by: Uuid, // User ID who last updated this target
     pub updated_at: i64,
@@ -28,6 +32,7 @@ impl Target {
             server_public_key: String::default(),
             description: None,
             proxy: None,
+            kind: TargetKind::Linux,
             is_active: true,
             updated_by,
             updated_at: 0,
@@ -63,6 +68,7 @@ impl From<crate::database::entity::target::Model> for Target {
             server_public_key: m.server_public_key,
             description: m.description,
             proxy: m.proxy,
+            kind: m.kind,
             is_active: m.is_active,
             updated_by: m.updated_by,
             updated_at: m.updated_at,
@@ -83,6 +89,7 @@ impl Target {
             server_public_key: Set(self.server_public_key),
             description: Set(self.description),
             proxy: Set(self.proxy),
+            kind: Set(self.kind),
             is_active: Set(self.is_active),
             updated_by: Set(self.updated_by),
             updated_at: Set(self.updated_at),

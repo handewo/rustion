@@ -1,0 +1,55 @@
+-- Make `target.kind` NOT NULL.
+--
+-- Required by the change that made the column a `TargetKind` enum instead of an
+-- optional one. `kind` holds what a target is: `0` Linux, `1` Cisco IOS/IOS-XE,
+-- `2` Huawei VRP, `3` H3C Comware, `4` Juniper Junos. Before it, a row from
+-- before the column existed could hold `NULL`, which the app read as Linux.
+-- After it, every row has a class and the column refuses `NULL`. There is no
+-- migration runner in this tree and `DatabaseRepository::initialize` never
+-- alters existing tables, so this has to be applied by hand, once, per
+-- database, with the server stopped.
+--
+-- Existing rows do not need to be examined: whatever they hold is kept, and a
+-- `NULL` — a row written while the column was optional — becomes `0`.
+--
+-- Not applying it does not break anything: the server starts, a `NULL` simply
+-- fails the read of that one target with a decoding error, and a write that
+-- names the column still works. Apply it so that cannot happen.
+--
+-- Apply 001 through 004 first if they have not been.
+--
+-- Back up first.
+--
+-- Run the section for your backend only.
+
+-- ---------------------------------------------------------------- SQLite
+--
+--   sqlite3 -bail rustion.db < migrations/005-target-kind-not-null.sql
+--
+-- A table created before this change has no `kind` column at all, or a nullable
+-- one if it was written while the column was optional. The first statement adds
+-- the column when it is missing (a duplicate-column error means it is there:
+-- `-bail` stops on it, so drop that line and run the rest); the second fills
+-- any `NULL`. SQLite cannot tighten a column to NOT NULL without rebuilding
+-- the table, which is left alone: the column stays nullable, and the app never
+-- writes `NULL` into it.
+--
+--   ALTER TABLE target ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;
+--   UPDATE target SET kind = 0 WHERE kind IS NULL;
+
+-- ------------------------------------------------------------ PostgreSQL
+--
+-- Untested — written from the documented behaviour, not run.
+--
+--   ALTER TABLE target ADD COLUMN IF NOT EXISTS kind integer NOT NULL DEFAULT 0;
+--   UPDATE target SET kind = 0 WHERE kind IS NULL;
+--   ALTER TABLE target ALTER COLUMN kind SET NOT NULL;
+--   ALTER TABLE target ALTER COLUMN kind DROP DEFAULT;
+
+-- ------------------------------------------------------------------ MySQL
+--
+-- Untested — written from the documented behaviour, not run.
+--
+--   ALTER TABLE target ADD COLUMN kind INT NOT NULL DEFAULT 0;
+--   UPDATE target SET kind = 0 WHERE kind IS NULL;
+--   ALTER TABLE target MODIFY COLUMN kind INT NOT NULL;

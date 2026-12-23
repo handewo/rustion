@@ -92,6 +92,7 @@ use tempfile::TempDir;
 use crate::database::common::{
     ACT_EXEC, ACT_LOGIN, ACT_PTY, ACT_SHELL, INTERNAL_ACTIONS, OBJ_ADMIN, OBJ_LOGIN, OBJ_PLAYER,
 };
+use crate::database::entity::target::TargetKind;
 use crate::database::models::{
     CasbinName, CasbinRule, NamePtype, Ptype, Secret, Target, TargetSecret, User,
 };
@@ -410,6 +411,14 @@ pub fn build() -> (Fixture, Data) {
         t.description = (name == "sun").then(|| "shared bastion-side host".to_string());
         // Storage-only here; the URI is parsed on the connection path.
         t.proxy = (name == "jupiter1").then(|| "http://proxy.fixture.test:3128".to_string());
+        // A class per vendor, so the app's per-kind paths have a target to name.
+        t.kind = match name.as_str() {
+            "mars1" => TargetKind::CiscoIos,
+            "mars2" => TargetKind::HuaweiVrp,
+            "mars3" => TargetKind::H3cComware,
+            "mars4" => TargetKind::JuniperJunos,
+            _ => TargetKind::Linux,
+        };
         t.is_active = !matches!(name.as_str(), "saturn5" | "venus1");
         target_ids.insert(name, t.id);
         targets.push(t);
