@@ -847,6 +847,11 @@ fn the_fake_unwraps_both_become_forms() {
     );
 }
 
+/// One session through a real `BastionServer` to a fake target on a local
+/// port. Each test seeds its own SQLite file and opens a server on it; run
+/// under the whole suite at once they starved each other's disk and timed
+/// out, so they run one after another (`serial`), the rest of the suite
+/// staying parallel.
 mod through_the_bastion {
     use super::super::commands::in_become;
     use super::super::{Landing, PROBE, SWITCH, landing, runs_lines};
@@ -864,6 +869,7 @@ mod through_the_bastion {
     use russh::keys::{Algorithm, PrivateKey};
     use russh::{ChannelMsg, client as ru_client, server as ru_server};
     use sea_orm::ActiveValue::Set;
+    use serial_test::serial;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1347,6 +1353,7 @@ mod through_the_bastion {
     }
 
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_user_runs_only_what_the_set_allows() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -1455,6 +1462,7 @@ mod through_the_bastion {
     /// may not stand there, or is no command, is refused here and nothing
     /// reaches the target.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_chain_runs_as_one_exec_on_the_target() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -1524,6 +1532,7 @@ mod through_the_bastion {
     /// out when the target ignores `signal` requests, as the fake `/bin/hang`
     /// does and OpenSSH before 7.9 does.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_second_session_lists_and_kills_a_running_command() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -1608,6 +1617,7 @@ mod through_the_bastion {
     /// which it was, where before all three read as a run that merely ended.
     /// A refused run is a job too: its row names the number.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_run_row_says_how_the_run_ended() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -1661,6 +1671,7 @@ mod through_the_bastion {
     /// `command_history` under the one `limited` scope, behind the prompt;
     /// the admin shell's scope stays apart.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn the_lines_run_are_kept_in_the_limited_history() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -1722,6 +1733,7 @@ mod through_the_bastion {
     /// admin and selector prompts: red while the line matches nothing of
     /// it, green for the word once it completes.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn typing_shows_the_set_matches_in_colour() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -1755,6 +1767,7 @@ mod through_the_bastion {
     /// A clean `exit` reports status 0 to the client, so `ssh` itself
     /// exits 0; a channel closed without a status reads as failure.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_normal_exit_reports_zero() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -1782,6 +1795,7 @@ mod through_the_bastion {
     /// tells the two apart: the directory is still there, so the prompt
     /// keeps the command's own 125 and nothing is said.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_commands_own_125_is_not_the_sentinel() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -1852,6 +1866,7 @@ mod through_the_bastion {
     /// meaning — nothing says the directory is gone — and a `cd` the
     /// target never answered moves the visit nowhere and claims nothing.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_target_slower_than_the_query_timeout_claims_nothing() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -1943,6 +1958,7 @@ mod through_the_bastion {
     /// lines, then commands — each one must run what was typed, not replay
     /// the failed `cd` or carry the missing directory into a run.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_failed_cd_does_not_replay_on_later_lines() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2024,6 +2040,7 @@ mod through_the_bastion {
     /// nothing: the visit stays in the dead directory until the user `cd`s
     /// out of it themselves.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_run_from_a_vanished_directory_hints_until_the_user_moves() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2123,6 +2140,7 @@ mod through_the_bastion {
     /// when it goes through, and with the target's own words when the
     /// directory the user named is not there either.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_cd_leaves_a_vanished_working_directory() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2220,6 +2238,7 @@ mod through_the_bastion {
     }
 
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_visit_that_cannot_be_recorded_ends() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2255,6 +2274,7 @@ mod through_the_bastion {
     /// to the binding user, with no probe, in the directory the mode was
     /// entered from.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_become_mode_runs_every_line_as_the_user() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2391,6 +2411,7 @@ mod through_the_bastion {
     /// the directory put back — and only out of the target at the binding
     /// prompt, then out of the shell at `>`.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn ctrl_d_in_a_become_mode_returns_to_the_binding_user() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2449,6 +2470,7 @@ mod through_the_bastion {
     /// every line. A user the target refuses leaves the mode as it was,
     /// with the target's words, and writes no row.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_su_binding_sends_the_su_form() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2508,6 +2530,7 @@ mod through_the_bastion {
     /// A binding with no become method: `become` is refused here, with a
     /// row, and the target is not asked.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_binding_without_a_method_refuses_become_and_the_target_is_not_asked() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2545,6 +2568,7 @@ mod through_the_bastion {
     /// No granted command names another user: `become` is refused here, with
     /// a row, and the target is not asked.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_user_no_command_names_is_refused_here() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2583,6 +2607,7 @@ mod through_the_bastion {
     /// A directory deleted while in the mode is the one `exit` returns to:
     /// nothing is asked on the way back, and the next run finds it gone.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_directory_deleted_while_become_tells_its_story_on_return() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2635,6 +2660,7 @@ mod through_the_bastion {
     /// `rjobs` lists a run in the mode under the user it runs as, and its
     /// row's command names the become.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_run_in_the_mode_is_listed_under_that_user() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2766,6 +2792,7 @@ mod through_the_bastion {
     /// starts, and
     /// the rest is logged. `sh`, `bash` and `zsh` all get in.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn the_entry_probe_asks_for_the_login_shell_home_and_lang() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2801,6 +2828,7 @@ mod through_the_bastion {
     /// target is asked nothing more, and the user stays at `>`. A shell
     /// the target did not set is refused the same way, as unset.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_login_shell_that_cannot_run_lines_is_refused() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2851,6 +2879,7 @@ mod through_the_bastion {
     /// user, and the target is asked nothing more for the switch. As every
     /// refusal by the target, it writes no row.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_become_user_whose_shell_cannot_run_lines_is_refused() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2903,6 +2932,7 @@ mod through_the_bastion {
     /// become's does: the login did not land in a directory, and the
     /// target said why. Failing silently is still "cannot connect".
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_failed_entry_probe_shows_the_targets_words() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -2942,6 +2972,7 @@ mod through_the_bastion {
     /// flag, a pty, `stdin` or a become list — is refused on the bastion
     /// with its own row, and never reaches the device.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_cisco_switch_is_entered_without_a_probe_and_runs_bare_lines() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -3033,6 +3064,7 @@ mod through_the_bastion {
 
     /// Junos pages nothing before a command, and each line carries `| no-more`.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_junos_line_carries_no_more() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -3067,6 +3099,7 @@ mod through_the_bastion {
     /// The job table works on a switch: a hanging line is listed and stopped
     /// from a second session, and its row says so.
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn a_hanging_switch_command_is_listed_and_killed() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();
@@ -3125,6 +3158,7 @@ mod through_the_bastion {
     ],"cd":["/var/log(/.*)?"]}"#;
 
     #[tokio::test]
+    #[serial(limited_shell)]
     async fn tab_completes_from_the_sets_and_from_the_target() {
         let db = fixture::seed().await;
         let mut config = Config::default().gen_secret_token();

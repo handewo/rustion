@@ -308,7 +308,9 @@ Tests are inline (`#[cfg(test)]` modules) in:
   refusal and a silent close, each on its own row; and Tab at the visit prompt,
   with a raw `\t` on the channel, completing from the set and from what the
   fake lists (`ls -1Ap`, a `complete` program), one exec per query and no
-  audit row.
+  audit row. The `through_the_bastion` tests are `#[serial]` with each
+  other: each seeds and opens its own SQLite file, and under the whole suite
+  at once they starved the disk and timed out.
 - `server/app/limited_shell/completion.rs` — The completer over the fake
   target: the words it knows at once, a query `Pending` until the task lands
   its answer, the cache answering the second Tab, the exec in a become and on

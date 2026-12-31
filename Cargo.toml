@@ -95,5 +95,6 @@ russh-sftp = "3.0.0"
 
 
 [dev-dependencies]
+serial_test = "4.0.1"
 tempfile = "3.0"
 tokio = { version = "1.54.0", features = ["macros", "rt-multi-thread"] }
