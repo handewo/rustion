@@ -2,10 +2,11 @@
 //! granted sets, or a refusal. No I/O here, so every decision is testable.
 
 use crate::command::{
-    Approved, LexError, MAX_LINE_LEN, Rejection,
-    kind::normalize,
+    Approved, Expectation, LexError, MAX_LINE_LEN, Rejection,
+    kind::{Kind, normalize},
     lex::{self, Op},
-    policy::is_valid_user,
+    policy::{Completion, is_valid_user},
+    template::{Next, Slot},
 };
 use crate::database::models::BecomeMethod;
 use crate::i18n::Strings;
@@ -13,6 +14,74 @@ use crate::server::CompiledCommandSet;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// One thing tab may offer for the word being typed: a word the shell
+/// knows, or a query whose stdout lines are the candidates.
+#[derive(Debug, Clone)]
+pub(crate) enum Candidate {
+    Word(String),
+    /// What follows a word typed whole: a word or a query with nothing of
+    /// it typed, placed after that word — the completer sets its span empty
+    /// at the line's end and leads its value with a space.
+    After(Box<Candidate>),
+    /// A literal that stops at a slot still to fill (`MemoryHigh=` with no
+    /// way to list values): offered alone, with no space after it.
+    Head(String),
+    /// Run `command` on the target, in the shape of a line; each line of
+    /// its stdout is a candidate for a placeholder of `kind`, kept when it
+    /// starts with `prefix`, glued between `before` and `after`.
+    Query {
+        command: String,
+        kind: Kind,
+        prefix: String,
+        before: String,
+        after: String,
+        /// A slot follows in the word (`{{ipv4}}:{{port}}`): a name glued
+        /// to `after` is not a whole word, and gets no space after it.
+        tail: bool,
+    },
+}
+
+/// What lists the current directory on the target: one entry a line,
+/// directories marked with `/`, hidden entries left out.
+pub(crate) const LISTING: &str = "ls -1Ap";
+
+/// The listing for a path being typed: the working directory when it names
+/// none, else the directory it does — `/et` lists `/`, `../lo` lists `../`,
+/// `logs/` lists `logs/` — as `ls -1Ap -- '<dir>'`. The second and third are
+/// what the suggestion replaces and what the typed name is compared with: the
+/// directory with the word's quote, and what follows the slash. `None` for a
+/// path the listing could not take: a `$`, a `;`, a space, a `~` — the
+/// shell's, not a directory's.
+pub(crate) fn listing_for(prefix: &str, before: &str) -> Option<(String, String, String)> {
+    let (quote, rest) = match prefix.as_bytes().first() {
+        Some(q @ (b'\'' | b'"')) => {
+            // A word closed by its own quote is still being typed.
+            let rest = match prefix.as_bytes().last() {
+                Some(last) if last == q && prefix.len() >= 3 => &prefix[1..prefix.len() - 1],
+                _ => &prefix[1..],
+            };
+            (&prefix[..1], rest)
+        }
+        _ => ("", prefix),
+    };
+    let Some(i) = rest.rfind('/') else {
+        return Some((LISTING.to_owned(), before.to_owned(), prefix.to_owned()));
+    };
+    let (dir, base) = (&rest[..=i], &rest[i + 1..]);
+    let safe = dir
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._/".contains(&b))
+        && !base.contains(['\'', '"']);
+    if !safe {
+        return None;
+    }
+    Some((
+        format!("ls -1Ap -- {}", sh_quote(dir)),
+        format!("{before}{quote}{dir}"),
+        base.to_owned(),
+    ))
+}
 
 /// The built-ins, with the usage line help shows for each.
 /// The built-ins only a host has: they work on a directory, or by switching
@@ -689,6 +758,264 @@ impl Commands {
         out
     }
 
+    /// Whether `alias` runs here: granted by one set, and as the user the
+    /// next line runs as. What would be refused is not offered.
+    pub(crate) fn runs_here(&self, alias: &str, as_user: Option<&str>) -> bool {
+        if self.duplicates.contains_key(alias) {
+            return false;
+        }
+        let Some(&i) = self.owner.get(alias) else {
+            return false;
+        };
+        let users = self.sets[i].policy.becomes(alias);
+        let user = as_user.unwrap_or(&self.binding_user);
+        // An empty list runs as the binding user only.
+        users.iter().any(|u| u == user) || (users.is_empty() && user == self.binding_user)
+    }
+
+    /// What tab may offer for the word the cursor is on, at the end of
+    /// `text`: the next word of the command being typed, or a query the
+    /// target answers. Built-ins answer from what the shell knows; on a
+    /// switch there is no `cd` and no `become`. Nothing for a line that
+    /// does not lex.
+    pub(crate) fn complete(
+        &self,
+        text: &str,
+        pwd: &str,
+        as_user: Option<&str>,
+        on_switch: bool,
+    ) -> Vec<Candidate> {
+        let Ok(pieces) = lex::split_chain(text) else {
+            return vec![];
+        };
+        let Some((_, last)) = pieces.last() else {
+            return vec![];
+        };
+        // A chain starting with an operator is no command at all.
+        if pieces.len() > 1 && pieces[0].1.trim().is_empty() {
+            return vec![];
+        }
+        let segment = last.trim_start();
+        let boundary = segment.ends_with(char::is_whitespace);
+        let Ok(words) = lex::split_words(segment) else {
+            return vec![];
+        };
+        let (typed, partial) = match (boundary, words.split_last()) {
+            (true, _) => (words.as_slice(), ""),
+            (false, Some((last, all))) => (all, *last),
+            (false, None) => (&[][..], ""),
+        };
+        let words = |names: Vec<String>| -> Vec<Candidate> {
+            names
+                .into_iter()
+                .filter(|n| n.starts_with(partial))
+                .map(Candidate::Word)
+                .collect()
+        };
+        if typed.is_empty() {
+            let names = if on_switch {
+                self.completions_on_switch()
+            } else {
+                self.completions()
+            };
+            return words(
+                names
+                    .into_iter()
+                    .filter(|n| BUILTINS.iter().any(|(b, _)| b == n) || self.runs_here(n, as_user))
+                    .collect(),
+            );
+        }
+        let Some(alias) = unquote(typed[0]) else {
+            return vec![];
+        };
+        let args = &typed[1..];
+        match alias.as_str() {
+            "help" if args.is_empty() => words(if on_switch {
+                self.completions_on_switch()
+            } else {
+                self.completions()
+            }),
+            "become" if args.is_empty() && !on_switch => words(self.become_users()),
+            "cd" if args.is_empty() && !on_switch => listing_for(partial, "")
+                .map(|(command, before, prefix)| Candidate::Query {
+                    command,
+                    kind: Kind::AnyPath,
+                    prefix,
+                    before,
+                    after: String::new(),
+                    tail: false,
+                })
+                .into_iter()
+                .collect(),
+            "rkill" | "pwd" | "exit" | "rjobs" | "help" | "become" | "cd" => vec![],
+            _ if !self.runs_here(&alias, as_user) => vec![],
+            _ => self.sets[self.owner[&alias]]
+                .policy
+                .complete(&alias, args, partial, pwd)
+                .map(|(expectations, completion)| {
+                    expectations
+                        .into_iter()
+                        .filter_map(|expectation| match expectation {
+                            Expectation::Option(option) => option
+                                .starts_with(partial)
+                                .then(|| vec![Candidate::Word(option)]),
+                            Expectation::Next(Next::Literal(literal)) => {
+                                Some(vec![Candidate::Word(literal)])
+                            }
+                            // Nothing of a word after a whole one is typed.
+                            Expectation::Next(Next::After(next)) => {
+                                let next = *next;
+                                match next {
+                                    Next::Literal(literal) => Some(vec![Candidate::Word(literal)]),
+                                    Next::Slot(slot) => {
+                                        Some(self.sources(
+                                            &slot, completion, "", "", "", false, on_switch,
+                                        ))
+                                    }
+                                    Next::Inline {
+                                        before,
+                                        after,
+                                        slot,
+                                        more,
+                                    } => {
+                                        // Nothing lists the slot's candidates:
+                                        // the literal is still a word to type,
+                                        // the value left to the user.
+                                        let mut found = self.sources(
+                                            &slot, completion, "", &before, &after, more, on_switch,
+                                        );
+                                        if found.is_empty() && !before.is_empty() {
+                                            found.push(Candidate::Head(before));
+                                        }
+                                        Some(found)
+                                    }
+                                    Next::After(_) => None,
+                                }
+                                .map(|found| {
+                                    found
+                                        .into_iter()
+                                        .map(|candidate| Candidate::After(Box::new(candidate)))
+                                        .collect::<Vec<_>>()
+                                })
+                            }
+                            Expectation::Next(Next::Slot(slot)) => Some(
+                                self.sources(&slot, completion, partial, "", "", false, on_switch),
+                            ),
+                            Expectation::Next(Next::Inline {
+                                before,
+                                after,
+                                slot,
+                                more,
+                            }) => {
+                                // The literal typed so far is a prefix of
+                                // itself: the slot is offered with all of it.
+                                let (prefix, before) = match partial.strip_prefix(before.as_str()) {
+                                    Some(prefix) => (prefix.to_owned(), before),
+                                    None if before.starts_with(partial) => (String::new(), before),
+                                    None => return None,
+                                };
+                                // Nothing lists the slot's candidates:
+                                // with nothing of it typed, the literal is
+                                // still a word to finish (`Memory` →
+                                // `MemoryHigh=`); with a value typed, the
+                                // word is the user's — offering the literal
+                                // would replace it and drop the value.
+                                let mut found = self.sources(
+                                    &slot, completion, &prefix, &before, &after, more, on_switch,
+                                );
+                                if found.is_empty()
+                                    && !before.is_empty()
+                                    && prefix.is_empty()
+                                    && before != partial
+                                {
+                                    found.push(Candidate::Head(before));
+                                }
+                                Some(found)
+                            }
+                        })
+                        .flatten()
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Every candidate for a placeholder: its query when there is one, else
+    /// the words a custom type is (`a|b|c`), glued as the query's would be.
+    #[allow(clippy::too_many_arguments)]
+    fn sources(
+        &self,
+        slot: &Slot,
+        completion: &Completion,
+        prefix: &str,
+        before: &str,
+        after: &str,
+        more: bool,
+        on_switch: bool,
+    ) -> Vec<Candidate> {
+        if let Some(mut query) = self.source(slot, completion, prefix, before, after, on_switch) {
+            // A slot still to come: the name is not a whole word.
+            if let Candidate::Query { tail, .. } = &mut query {
+                *tail = more;
+            }
+            return vec![query];
+        }
+        slot.kind()
+            .words()
+            .iter()
+            .filter(|word| word.starts_with(prefix))
+            .map(|word| format!("{before}{word}{after}"))
+            // A literal with a slot still to come is a head, not a word.
+            .map(|word| {
+                if more {
+                    Candidate::Head(word)
+                } else {
+                    Candidate::Word(word)
+                }
+            })
+            .collect()
+    }
+
+    /// The query listing a placeholder's candidates: the command's
+    /// `complete` for it, else — on a host — the directory for one that
+    /// names a file. `None` for a placeholder the target is never asked
+    /// about.
+    fn source(
+        &self,
+        slot: &Slot,
+        completion: &Completion,
+        prefix: &str,
+        before: &str,
+        after: &str,
+        on_switch: bool,
+    ) -> Option<Candidate> {
+        let kind = slot.kind().clone();
+        // A `complete` is asked as it is; the directory for what the user
+        // has typed of a path.
+        if let Some(command) = completion.for_slot(slot.id()) {
+            return Some(Candidate::Query {
+                command: command.to_owned(),
+                kind,
+                prefix: prefix.to_owned(),
+                before: before.to_owned(),
+                after: after.to_owned(),
+                tail: false,
+            });
+        }
+        if on_switch || !matches!(kind, Kind::Path(_) | Kind::AnyPath | Kind::Any | Kind::Text) {
+            return None;
+        }
+        let (command, before, prefix) = listing_for(prefix, before)?;
+        Some(Candidate::Query {
+            command,
+            kind,
+            prefix,
+            before,
+            after: after.to_owned(),
+            tail: false,
+        })
+    }
+
     /// `help ALIAS`, in the layout of `--help`: name, description, usage
     /// lines, options. `None` for an alias that does not run here. The
     /// built-ins show their usage alone, except `rjobs` and `rkill`, which
@@ -797,7 +1124,7 @@ pub(crate) fn job_builtin(line: &str) -> Result<Option<Line>, &'static str> {
 /// or `plain`. `None` for anything else, such as quotes in the middle of a
 /// word, or a control character. The result is quoted again before it is
 /// sent, so no character in it reaches the target's shell as syntax.
-fn unquote(word: &str) -> Option<String> {
+pub(crate) fn unquote(word: &str) -> Option<String> {
     let inner = match word.chars().next() {
         Some(q @ ('\'' | '"')) if word.len() >= 2 && word.ends_with(q) => {
             let inner = &word[1..word.len() - 1];
@@ -1844,5 +2171,405 @@ mod tests {
         // A host's help still has all of it.
         let host = c.help(tr(), tr().ls_help_exit).join("\n");
         assert!(host.contains("cd ") && host.contains(tr().ls_pipe_hint));
+    }
+
+    /// The same words, counted per word: a menu shows them sorted anyway.
+    fn same(left: Vec<String>, right: &[&str]) -> bool {
+        let mut left = left;
+        let mut right = right.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        left.sort();
+        right.sort();
+        left == right
+    }
+
+    #[test]
+    fn an_inline_candidate_ends_at_the_next_slot() {
+        // Two slots in one word: the first's candidate is glued to the
+        // literal between them, and the second is left to type.
+        let c = Commands::new(
+            vec![set(
+                "dummy",
+                json!({ "commands": [
+                    { "alias": "dummy", "exec": "/usr/bin/dummy {{args}}",
+                      "argsList": ["{{name:NAME::p}}/etc/{{name:conf::conf}}/sys", "-h {{name:NAME::q}}"],
+                      "complete": {"p": "echo asdf", "conf": "echo asdf qwerty"} },
+                ]}),
+            )],
+            "root",
+        );
+        assert!(same(
+            complete(&c, "dummy "),
+            &["w:-h", "q:echo asdf|||/etc/"]
+        ));
+        // Typed into the second slot: the option-like literal is not offered
+        // beside a word it shares nothing with, and the first slot's
+        // candidates, measured against the typed word, are all let through
+        // nothing of it.
+        // The second slot's query carries what was typed of it as the
+        // prefix of its candidates; the first slot's, the typed word, which
+        // lets none of its candidates through. The option-like literal is
+        // offered only under its own prefix.
+        assert!(same(
+            complete(&c, "dummy asdf/etc/"),
+            &[
+                "q:echo asdf|asdf/etc/||/etc/",
+                "q:echo asdf qwerty||asdf/etc/|/sys"
+            ]
+        ));
+        assert!(same(
+            complete(&c, "dummy asdf/etc/as"),
+            &[
+                "q:echo asdf|asdf/etc/as||/etc/",
+                "q:echo asdf qwerty|as|asdf/etc/|/sys"
+            ]
+        ));
+        assert!(same(
+            complete(&c, "dummy asdf/etc/asdf"),
+            &[
+                "q:echo asdf|asdf/etc/asdf||/etc/",
+                "q:echo asdf qwerty|asdf|asdf/etc/|/sys"
+            ]
+        ));
+        assert!(same(
+            complete(&c, "dummy -"),
+            &["q:echo asdf|-||/etc/", "w:-h"]
+        ));
+        // Stopped inside `/sys`: the whole word, finished, is the candidate.
+        assert!(same(
+            complete(&c, "dummy asdf/etc/dd/"),
+            &["q:echo asdf|asdf/etc/dd/||/etc/", "w:asdf/etc/dd/sys"]
+        ));
+    }
+
+    /// `w:word` or `q:command|prefix|before|after`.
+    fn complete(commands: &Commands, text: &str) -> Vec<String> {
+        commands
+            .complete(text, "/home/u", None, false)
+            .into_iter()
+            .map(|c| match c {
+                Candidate::Word(w) => format!("w:{w}"),
+                Candidate::Query {
+                    command,
+                    prefix,
+                    before,
+                    after,
+                    ..
+                } => {
+                    format!("q:{command}|{prefix}|{before}|{after}")
+                }
+                Candidate::After(inner) => match &*inner {
+                    Candidate::Word(w) => format!("a:{w}"),
+                    Candidate::Query {
+                        command,
+                        prefix,
+                        before,
+                        after,
+                        ..
+                    } => {
+                        format!("aq:{command}|{prefix}|{before}|{after}")
+                    }
+                    Candidate::After(_) => unreachable!("nested"),
+                    Candidate::Head(h) => format!("ah:{h}"),
+                },
+                Candidate::Head(h) => format!("h:{h}"),
+            })
+            .collect()
+    }
+
+    /// A custom type that is an alternation of literals offers them; a
+    /// `complete` for the slot is asked instead.
+    #[test]
+    fn a_custom_type_of_literals_offers_its_words() {
+        let with = |complete: Option<&str>| {
+            let mut command = json!({
+                "alias": "dummy", "exec": "/bin/dummy {{args}}",
+                "argsList": ["-g {{ops:OPS::ops}}", "--op={{ops:OPS::ops}}.d"],
+            });
+            if let Some(c) = complete {
+                command["complete"] = json!({ "ops": c });
+            }
+            Commands::new(
+                vec![set(
+                    "d",
+                    json!({ "types": { "custom": { "ops": "a|b|c" } }, "commands": [command] }),
+                )],
+                "root",
+            )
+        };
+        let c = with(None);
+        assert_eq!(complete(&c, "dummy -g "), ["w:a", "w:b", "w:c"]);
+        assert_eq!(complete(&c, "dummy -g b"), ["w:b"]);
+        assert_eq!(complete(&c, "dummy -g bz"), Vec::<String>::new());
+        assert_eq!(
+            complete(&c, "dummy --op="),
+            ["w:--op=a.d", "w:--op=b.d", "w:--op=c.d"]
+        );
+        assert_eq!(complete(&c, "dummy --op=b"), ["w:--op=b.d"]);
+        // A `complete` is asked instead, and the literal alone is not offered.
+        let c = with(Some("echo z"));
+        assert_eq!(complete(&c, "dummy -g "), ["q:echo z|||"]);
+    }
+
+    /// An inline word whose slot has no `complete` still offers its literal
+    /// (`MemoryHigh=` for `MemoryHigh={{name:SIZE}}`), the value left to type.
+    #[test]
+    fn an_inline_word_without_a_complete_offers_its_literal() {
+        let c = Commands::new(
+            vec![set(
+                "m",
+                json!({ "commands": [
+                    { "alias": "set_memory", "exec": "/usr/bin/systemctl {{args}}",
+                      "argsList": ["set-property user-{{digit:UID::uid}}.slice MemoryHigh={{name:SIZE}}"],
+                      "complete": {"uid": "true"} }
+                ] }),
+            )],
+            "root",
+        );
+        // The word being typed is whole: what follows goes after it.
+        assert_eq!(
+            complete(&c, "set_memory set-property user-1001.slice"),
+            ["ah:MemoryHigh="]
+        );
+        assert_eq!(
+            complete(&c, "set_memory set-property user-1001.slice "),
+            ["h:MemoryHigh="]
+        );
+        assert_eq!(
+            complete(&c, "set_memory set-property user-1001.sl"),
+            ["q:true|1001.sl|user-|.slice", "w:user-1001.slice"]
+        );
+        // The literal typed up to its slot: still nothing to fill it with,
+        // and with a value typed into it nothing may replace the word.
+        assert!(complete(&c, "set_memory set-property user-1001.slice MemoryHigh=").is_empty());
+        assert!(complete(&c, "set_memory set-property user-1001.slice MemoryHigh=3").is_empty());
+        assert!(complete(&c, "set_memory set-property user-1001.slice MemoryHigh=32G").is_empty());
+        // A literal word whole: the slot after it is asked for, to go after.
+        assert_eq!(
+            complete(&c, "set_memory set-property"),
+            ["aq:true||user-|.slice"]
+        );
+    }
+
+    fn units() -> Arc<CompiledCommandSet> {
+        set(
+            "units",
+            json!({ "commands": [
+                { "alias": "systemctl", "exec": "/usr/bin/systemctl {{args}}",
+                  "argsList": ["show {{name:unit::unit}}", "restart {{name:::other}}", "status {{name}}"],
+                  "complete": {"unit": "units", "other": "others"} },
+                { "alias": "cat", "exec": "/bin/cat {{args}}", "argsList": ["{{path:file:}}"] },
+                { "alias": "touch", "exec": "/bin/touch {{args}}", "argsList": ["{{anypath}}"] },
+                { "alias": "ping", "exec": "ping {{args}}", "argsList": ["{{name:host::h}}"] },
+                { "alias": "chown", "exec": "/bin/chown {{args}}", "argsList": ["--user={{name:::u}}"], "complete": {"u": "users"} },
+            ]}),
+        )
+    }
+
+    #[test]
+    fn the_first_word_is_the_commands() {
+        let c = Commands::new(vec![ops()], "root");
+        assert!(same(
+            complete(&c, ""),
+            &[
+                "w:sort",
+                "w:systemctl",
+                "w:cat",
+                "w:grep",
+                "w:sdu",
+                "w:htop",
+                "w:help",
+                "w:cd",
+                "w:pwd",
+                "w:rjobs",
+                "w:rkill",
+                "w:become",
+                "w:exit",
+            ]
+        ));
+        assert!(same(complete(&c, "s"), &["w:sdu", "w:sort", "w:systemctl"]));
+        assert!(same(complete(&c, "c"), &["w:cat", "w:cd"]));
+        assert!(same(complete(&c, "zz"), &[]));
+    }
+
+    #[test]
+    fn the_next_word_follows_the_templates() {
+        let c = Commands::new(vec![ops()], "root");
+        assert!(same(complete(&c, "systemctl "), &["w:start", "w:status"]));
+        assert!(same(complete(&c, "systemctl st"), &["w:start", "w:status"]));
+        assert!(same(
+            complete(&c, "sort -"),
+            &["w:-h", "w:-n", "w:-i", "w:-rn"]
+        ));
+        // After a slot that took its word: nothing left, nothing offered.
+        assert!(same(complete(&c, "systemctl start ab "), &[]));
+        // An alias that does not run, a line that does not lex.
+        assert!(same(complete(&c, "nope "), &[]));
+        assert!(same(complete(&c, "cat 'a"), &[]));
+        // The last command of a chain.
+        assert!(same(complete(&c, "cat f | gr"), &["w:grep"]));
+        assert!(same(
+            complete(&c, "cat f && "),
+            &[
+                "w:sort",
+                "w:systemctl",
+                "w:cat",
+                "w:grep",
+                "w:sdu",
+                "w:htop",
+                "w:help",
+                "w:cd",
+                "w:pwd",
+                "w:rjobs",
+                "w:rkill",
+                "w:become",
+                "w:exit"
+            ]
+        ));
+        assert!(same(complete(&c, "| "), &[]));
+    }
+
+    #[test]
+    fn builtins_answer_from_the_shell() {
+        let c = Commands::new(vec![ops()], "root");
+        assert!(same(
+            complete(&c, "help "),
+            &[
+                "w:sort",
+                "w:systemctl",
+                "w:cat",
+                "w:grep",
+                "w:sdu",
+                "w:htop",
+                "w:help",
+                "w:cd",
+                "w:pwd",
+                "w:rjobs",
+                "w:rkill",
+                "w:become",
+                "w:exit"
+            ]
+        ));
+        assert!(same(complete(&c, "help c"), &["w:cat", "w:cd"]));
+        assert!(same(complete(&c, "become "), &[]));
+        assert!(same(complete(&c, "cd "), &["q:ls -1Ap|||"]));
+        assert!(same(
+            complete(&c, "cd ../l"),
+            &["q:ls -1Ap -- '../'|l|../|"]
+        ));
+        for line in [
+            "rkill ",
+            "pwd ",
+            "exit ",
+            "rjobs ",
+            "help cd ",
+            "become oper ",
+        ] {
+            assert!(complete(&c, line).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn placeholders_ask_the_target() {
+        let c = Commands::new(vec![units()], "root");
+        // Each by its own id.
+        assert!(same(complete(&c, "systemctl show "), &["q:units|||"]));
+        assert!(same(complete(&c, "systemctl restart "), &["q:others|||"]));
+        // A `name` with no `complete` is never asked about.
+        assert!(same(complete(&c, "systemctl status "), &[]));
+        // The directory for what names a file.
+        assert!(same(complete(&c, "cat "), &["q:ls -1Ap|||"]));
+        assert!(same(
+            complete(&c, "cat /etc/p"),
+            &["q:ls -1Ap -- '/etc/'|p|/etc/|"]
+        ));
+        // A path with a slash names the directory to list, and what follows
+        // the slash is what is being typed there — glued back onto it.
+        assert_eq!(complete(&c, "cat /et"), ["q:ls -1Ap -- '/'|et|/|"]);
+        assert!(same(
+            complete(&c, "cd logs/"),
+            &["q:ls -1Ap -- 'logs/'||logs/|"]
+        ));
+        assert_eq!(complete(&c, "cat '/et'"), ["q:ls -1Ap -- '/'|et|'/|"]);
+        assert!(complete(&c, "cat '/et'x").is_empty());
+        // A path that is not one the listing could take asks nothing.
+        assert!(complete(&c, "cat 'a b/x").is_empty());
+        assert!(complete(&c, "cat $HO/x").is_empty());
+        assert!(complete(&c, "cat ~/et").is_empty());
+        // The directory is never asked of a switch.
+        assert!(c.complete("cat /et", "/", None, true).is_empty());
+        assert!(same(complete(&c, "touch "), &["q:ls -1Ap|||"]));
+        assert!(same(complete(&c, "ping "), &[]));
+        // Inline: the literal is stripped from the prefix and glued back.
+        assert!(same(complete(&c, "chown --user="), &["q:users||--user=|"]));
+        assert_eq!(
+            match c.complete("chown --user=ab", "/", None, false).remove(0) {
+                Candidate::Query {
+                    prefix,
+                    before,
+                    after,
+                    ..
+                } => (prefix, before, after),
+                _ => panic!("a query"),
+            },
+            ("ab".to_owned(), "--user=".to_owned(), String::new())
+        );
+        assert!(same(complete(&c, "chown ab"), &[]));
+    }
+
+    #[test]
+    fn what_would_be_refused_is_not_offered() {
+        let c = Commands::new(
+            vec![set(
+                "mode",
+                json!({ "commands": [
+                { "alias": "whoami", "exec": "/usr/bin/whoami", "become": ["oper"] },
+                { "alias": "uptime", "exec": "/usr/bin/uptime", "become": ["oper", "root"] },
+                { "alias": "df", "exec": "/bin/df" },
+                ]}),
+            )],
+            "root",
+        );
+        let first = |as_user: Option<&str>| {
+            c.complete("", "/", as_user, false)
+                .into_iter()
+                .filter_map(|c| match c {
+                    Candidate::Word(w) if ["whoami", "uptime", "df"].contains(&w.as_str()) => {
+                        Some(w)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(same(first(None), &["df", "uptime"]));
+        assert!(same(first(Some("root")), &["df", "uptime"]));
+        assert!(same(first(Some("oper")), &["whoami", "uptime"]));
+        assert!(first(Some("dev")).is_empty());
+        // Arguments follow the same rule.
+        assert!(c.complete("whoami ", "/", None, false).is_empty());
+        // A command without arguments has none to offer either.
+        assert!(c.complete("df ", "/", None, false).is_empty());
+    }
+
+    #[test]
+    fn a_switch_has_no_directory_and_no_become() {
+        let c = Commands::new(vec![units()], "root");
+        let on_switch = |text: &str| {
+            c.complete(text, "/", None, true)
+                .into_iter()
+                .map(|c| match c {
+                    Candidate::Word(w) => format!("w:{w}"),
+                    Candidate::Query { command, .. } => format!("q:{command}"),
+                    Candidate::After(_) | Candidate::Head(_) => unreachable!("not reached here"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(on_switch("cd ").is_empty());
+        assert!(on_switch("become ").is_empty());
+        assert!(same(on_switch("help r"), &["w:rjobs", "w:rkill"]));
+        // A `complete` still asks; the directory never does, as `ls` is not a switch's word.
+        assert!(same(on_switch("systemctl show "), &["q:units"]));
+        assert!(on_switch("cat ").is_empty());
+        // No `cd` among the first words either.
+        assert!(on_switch("cd").is_empty());
     }
 }

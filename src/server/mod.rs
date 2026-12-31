@@ -117,6 +117,11 @@ pub(super) trait HandlerBackend: Send + Clone {
         ext: extend_policy::ExtendPolicyReq,
     ) -> impl Future<Output = Result<Vec<Arc<CompiledCommandSet>>, ServerError>> + Send;
 
+    /// Changes at every swap of the policy snapshot: the admin's writes,
+    /// and the timer when one is set. What the limited shell compares to
+    /// know when the command sets it read are stale.
+    fn policies_id(&self) -> u64;
+
     /// How long a limited-shell command may run; zero is no limit.
     fn command_timeout(&self) -> std::time::Duration;
 

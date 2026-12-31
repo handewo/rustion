@@ -14,6 +14,7 @@
 //! line.
 
 mod commands;
+mod completion;
 mod run;
 #[cfg(test)]
 mod test;
@@ -39,11 +40,12 @@ use commands::{
     Cd, Commands, EXIT_FAILURE, EXIT_NOT_ALLOWED, EXIT_NOT_FOUND, Line, PWD_GONE, Refusal,
     exec_string, expand_tilde, in_become, job_builtin, sh_quote, switch_refusal,
 };
+use completion::{Cache as CompletionCache, Refresh, Remote, ShellCompleter};
 use crossterm::event::SenderWriter;
 use log::{debug, warn};
 use reedline::{
-    ColumnarMenu, Emacs, ExampleHighlighter, KeyCode, KeyModifiers, Keybindings, MenuBuilder,
-    Reedline, ReedlineEvent, ReedlineMenu, Signal, default_emacs_keybindings,
+    ColumnarMenu, Completer, Emacs, ExampleHighlighter, KeyCode, KeyModifiers, Keybindings,
+    MenuBuilder, Reedline, ReedlineEvent, ReedlineMenu, Signal, default_emacs_keybindings,
 };
 use run::{Job, Outcome};
 use russh::client as ru_client;
@@ -205,12 +207,23 @@ struct Editor {
 }
 
 impl Editor {
+    /// Read a line at the `>` prompt, completing the given words.
     async fn read_line(&mut self, prompt: String, words: Vec<String>) -> Option<String> {
         let mut completer = Box::new(
             crate::terminal::BastionCompleter::with_inclusions(&['-', '_', '@', '.'])
                 .set_min_word_len(0),
         );
         completer.insert(words.clone());
+        self.read_line_with(prompt, completer, words).await
+    }
+
+    /// Read a line with the completer of the prompt's own.
+    async fn read_line_with(
+        &mut self,
+        prompt: String,
+        completer: Box<dyn Completer>,
+        words: Vec<String>,
+    ) -> Option<String> {
         // What the completer offers is what turns green: the highlighter
         // shares its word list, so a granted word settles green as it
         // completes and a line matching nothing shows red — the same
@@ -263,6 +276,9 @@ struct Visit {
     /// On a target running a network operating system: its pager was turned
     /// off for this visit, before the first line.
     pager_off: bool,
+    /// What the target has answered the prompts' completion queries, kept
+    /// for the visit so a listing asked once is not asked per prompt.
+    completions: Arc<CompletionCache>,
 }
 
 impl Visit {
@@ -468,6 +484,7 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             binding_home: String::new(),
             saved_pwd: None,
             pager_off: false,
+            completions: Arc::default(),
         };
         // A target running a network operating system has no directory to
         // land in and no login shell to read: there is nothing to probe, and
@@ -580,8 +597,9 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
         &mut self,
         editor: &mut Editor,
         visit: &mut Visit,
-        mut commands: Commands,
+        commands: Commands,
     ) -> Result<(), AppError> {
+        let mut commands = Arc::new(commands);
         loop {
             // The prompt carries the last command's exit code when it
             // failed, until the next command runs. The `> ` is the mode
@@ -605,7 +623,42 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
             } else {
                 commands.completions()
             };
-            let Some(line) = editor.read_line(prompt, words).await else {
+            // Tab completes from the sets and, for a placeholder, from
+            // what the target lists: over the visit's connection, or one
+            // made for the query when the visit has none yet.
+            let remote = match &visit.handle {
+                Some(handle) => Remote::Pooled(handle.clone()),
+                None => Remote::Fresh {
+                    backend: self.backend.clone(),
+                    target: visit.target.clone(),
+                    binding_id: visit.binding.id,
+                },
+            };
+            // A Tab finds a set saved while this prompt sat open: the
+            // completer knows the snapshot the sets were read under.
+            let refresh = Refresh::new(
+                self.backend.clone(),
+                self.user_id,
+                visit.binding.id,
+                self.client_ip,
+                &visit.binding.secret_user,
+            );
+            let completer = ShellCompleter::with_cache(
+                self.handler_id,
+                commands.clone(),
+                self.backend.policies_id(),
+                Some(refresh),
+                remote,
+                &visit.pwd,
+                visit.as_user.as_deref(),
+                visit.method(),
+                visit.target.kind,
+                visit.completions.clone(),
+            );
+            let Some(line) = editor
+                .read_line_with(prompt, Box::new(completer), words)
+                .await
+            else {
                 // Ctrl-D is `exit`: in a mode, back to the binding user;
                 // at the binding prompt, out of the target.
                 if visit.as_user.is_some() {
@@ -614,10 +667,13 @@ impl<B: 'static + HandlerBackend + Send + Sync> Shell<B> {
                 }
                 return Ok(());
             };
-            commands = Commands::new(
+            // The sets again for the next prompt: one saved while this
+            // prompt sat open is what the next Tab completes from, through
+            // the completer, and what the next line is read with.
+            commands = Arc::new(Commands::new(
                 self.sets(visit.binding.id).await?,
                 &visit.binding.secret_user,
-            );
+            ));
             if commands.is_empty() {
                 return self.say(self.tr.ls_revoked).await;
             }
@@ -1382,7 +1438,7 @@ fn pager_off(kind: TargetKind) -> Option<&'static str> {
 /// What one line runs as on a target running a network operating system:
 /// the command line alone — no `cd`, no shell, the device runs it in its
 /// own CLI — with the vendor's own way of keeping the output whole.
-fn switch_exec(kind: TargetKind, line: &str) -> String {
+pub(crate) fn switch_exec(kind: TargetKind, line: &str) -> String {
     match kind {
         TargetKind::JuniperJunos => format!("{line} | no-more"),
         _ => line.to_owned(),

@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Ev {
+pub(super) enum Ev {
     Pty(String, u32, u32),
     Exec(String),
     Data(Vec<u8>),
@@ -26,7 +26,7 @@ enum Ev {
 }
 
 #[derive(Clone, Default)]
-struct Target {
+pub(super) struct Target {
     seen: Arc<Mutex<Vec<Ev>>>,
     /// The program of the last exec, by the part after `&&`.
     program: Arc<Mutex<String>>,
@@ -54,11 +54,21 @@ struct Target {
     /// What the target is; `None` is a Linux host. A target running a
     /// network operating system answers every exec with its own words and
     /// exit 0, the pager commands with silence, and hangs on `hang`.
-    kind: Arc<Mutex<Option<TargetKind>>>,
+    pub(super) kind: Arc<Mutex<Option<TargetKind>>>,
+    /// What `ls -1Ap`, the directory listing a Tab asks for, answers; the
+    /// default is a directory with a few names in it.
+    pub(super) listing: Arc<Mutex<Vec<String>>>,
+    /// What `ls -1Ap -- 'DIR'`, the listing of a directory the typed path
+    /// names, answers, by the directory as the shell typed it (`/`, `../`,
+    /// `$HOME/`); a directory not here says nothing.
+    pub(super) dir_listings: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// What a command's `complete` program answers, by the program as the
+    /// bastion wrote it. A program not here says nothing.
+    pub(super) complete: Arc<Mutex<std::collections::HashMap<String, String>>>,
 }
 
 impl Target {
-    fn seen(&self) -> Vec<Ev> {
+    pub(super) fn seen(&self) -> Vec<Ev> {
         self.seen.lock().unwrap().clone()
     }
 
@@ -350,6 +360,38 @@ impl ru_server::Handler for Target {
             // After `&&` a command needs no pipe flag: it runs, and its
             // status is the line's.
             "/usr/bin/df -h && /bin/false" => finish(session, channel, 3),
+            // The directory listing a Tab asks for, and a command's
+            // `complete`. `slow` answers after any completion timeout.
+            p if p.starts_with("ls -1Ap") => {
+                // `ls -1Ap` lists the working directory, `ls -1Ap -- 'DIR'`
+                // the one named, `$HOME/` standing for a `~/`.
+                let names = if p == "ls -1Ap" {
+                    self.listing.lock().unwrap().clone().join("\n") + "\n"
+                } else {
+                    let dir = p
+                        .rsplit_once(' ')
+                        .map(|(_, d)| d.trim_matches(['\'', '"']).to_owned())
+                        .unwrap_or_default();
+                    self.dir_listings
+                        .lock()
+                        .unwrap()
+                        .get(&dir)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                session.data(channel, Bytes::from(names))?;
+                finish(session, channel, 0)
+            }
+            "/bin/slow" => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                session.data(channel, Bytes::from_static(b"late\n"))?;
+                finish(session, channel, 0)
+            }
+            p if self.complete.lock().unwrap().contains_key(p) => {
+                let words = self.complete.lock().unwrap()[p].clone();
+                session.data(channel, Bytes::from(words))?;
+                finish(session, channel, 0)
+            }
             "/bin/rmdir /var/log/gone" => {
                 self.dirs().remove("/var/log/gone");
                 finish(session, channel, 0)
@@ -411,7 +453,7 @@ impl ru_server::Handler for Target {
     }
 }
 
-struct AnyHostKey;
+pub(super) struct AnyHostKey;
 
 impl ru_client::Handler for AnyHostKey {
     type Error = russh::Error;
@@ -427,7 +469,7 @@ async fn connect() -> (ru_client::Handle<AnyHostKey>, Target) {
 }
 
 /// A client connection to a fake target built to the test's liking.
-async fn connect_to(target: Target) -> (ru_client::Handle<AnyHostKey>, Target) {
+pub(super) async fn connect_to(target: Target) -> (ru_client::Handle<AnyHostKey>, Target) {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
     let config = Arc::new(ru_server::Config {
         keys: vec![key],
@@ -906,6 +948,20 @@ mod through_the_bastion {
         method: Option<BecomeMethod>,
         kind: TargetKind,
     ) -> (String, Target) {
+        target_tuned(server, f, user, config, method, kind, |_| {}).await
+    }
+
+    /// [`target_as`] with the fake set to the test's liking before it is
+    /// listened on.
+    async fn target_tuned(
+        server: &BastionServer,
+        f: &fixture::Fixture,
+        user: Uuid,
+        config: &str,
+        method: Option<BecomeMethod>,
+        kind: TargetKind,
+        tune: impl FnOnce(&mut Target),
+    ) -> (String, Target) {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
         let public = key.public_key().to_openssh().expect("openssh key");
         let config_key = Arc::new(ru_server::Config {
@@ -914,7 +970,7 @@ mod through_the_bastion {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let fake = Target {
+        let mut fake = Target {
             become_homes: Arc::new(std::sync::Mutex::new(
                 [("oper".to_owned(), "/home/oper".to_owned())]
                     .into_iter()
@@ -925,6 +981,7 @@ mod through_the_bastion {
             )),
             ..Default::default()
         };
+        tune(&mut fake);
         let handler = fake.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
@@ -1117,6 +1174,15 @@ mod through_the_bastion {
             .collect()
     }
 
+    /// [`execs`] without the entry probe, for a test that asks the target
+    /// only its own questions.
+    fn queries(fake: &Target) -> Vec<String> {
+        execs(fake)
+            .into_iter()
+            .filter(|cmd| cmd != super::PROBE)
+            .collect()
+    }
+
     /// What the client has been shown, answering the cursor-position queries
     /// the line editor makes as a terminal would.
     struct Screen {
@@ -1213,6 +1279,12 @@ mod through_the_bastion {
                 .data(format!("{line}\r").as_bytes())
                 .await
                 .unwrap();
+        }
+
+        /// Ctrl-C on a line: what the shell reads as cancel.
+        async fn ctrl_c(&mut self) {
+            self.text.clear();
+            self.channel.data(&b"\x03"[..]).await.unwrap();
         }
 
         /// Ctrl-D on an empty line: what a shell reads as EOF.
@@ -3034,5 +3106,208 @@ mod through_the_bastion {
         assert_eq!(execs(&fake), ["screen-length disable", "hang"]);
         let row = ran_row(&mut server, luka, "hang").await;
         assert!(row.contains("\"killed\":true"), "{row}");
+    }
+
+    /// The set the completion tests grant: a `systemctl` whose unit slot has
+    /// a `complete`, and a `cat` whose file slot lists the directory.
+    const COMPLETION_CONFIG: &str = r#"{"types":{"paths":{"home":"/home/u(/.*)?"}},"commands":[
+        {"alias":"systemctl","exec":"/usr/bin/systemctl {{args}}","argsList":[
+            "show {{name:unit::unit}}", "restart {{name:unit::unit}}",
+            "status {{name:unit::unit}}"], "options":["--user"],
+            "complete":{"unit":"/bin/units"},"description":"Controls systemd"},
+        {"alias":"cat","exec":"/usr/bin/cat {{args}}","argsList":["{{path:FILE}}"],
+            "description":"Shows a file"},
+        {"alias":"dff","exec":"/usr/bin/df {{args}}","argsList":["{{name:NAME::p}}","-h {{name:NAME::q}}"],
+            "complete":{"p":"echo asdf"}},
+        {"alias":"dummy","exec":"/usr/bin/dummy {{args}}",
+            "argsList":["{{name:NAME::p}}/etc/{{name:conf}}/sys","-h {{name:NAME::q}}"],
+            "complete":{"p":"echo zz"}}
+    ],"cd":["/var/log(/.*)?"]}"#;
+
+    #[tokio::test]
+    async fn tab_completes_from_the_sets_and_from_the_target() {
+        let db = fixture::seed().await;
+        let mut config = Config::default().gen_secret_token();
+        config.database = db.url.clone();
+        config.reuse_target_connection = false;
+        let mut server = BastionServer::with_config(config).await.expect("server");
+        let f = &db.fixture;
+        let luka = f.user(LUKA);
+        grant_login(&server, f, luka).await;
+        let (target, fake) = target_tuned(
+            &server,
+            f,
+            luka,
+            COMPLETION_CONFIG,
+            None,
+            TargetKind::Linux,
+            |t| {
+                *t.listing.lock().unwrap() = vec!["bin/".to_owned(), "notes.txt".to_owned()];
+                t.complete.lock().unwrap().insert(
+                    "/bin/units".to_owned(),
+                    "sshd.service\nnginx.service\n".to_owned(),
+                );
+                t.complete
+                    .lock()
+                    .unwrap()
+                    .insert("echo asdf".to_owned(), "asdf\n".to_owned());
+            },
+        )
+        .await;
+        server.reload_policies().await.unwrap();
+
+        let mut screen = connect_shell(&mut server).await;
+        screen.until("> ").await;
+        screen.type_line(&target).await;
+        let prompt = format!("root@{target}\x1b[96m> ");
+        screen.at_prompt(&prompt).await;
+
+        // After `systemctl`, Tab offers the set's own words — and asks the
+        // target nothing.
+        screen.text.clear();
+        screen.channel.data(&b"systemctl \t"[..]).await.unwrap();
+        screen.until("restart").await;
+        screen.until("status").await;
+        assert!(queries(&fake).is_empty(), "{:?}", execs(&fake));
+        screen.ctrl_c().await;
+        screen.at_prompt(&prompt).await;
+
+        // After `systemctl show`, the menu names what the `complete` lists:
+        // one exec, the line's own shape, and no audit row for it.
+        screen.text.clear();
+        screen
+            .channel
+            .data(&b"systemctl show \t"[..])
+            .await
+            .unwrap();
+        screen.until("sshd.service").await;
+        screen.until("nginx.service").await;
+        let asked = async {
+            while queries(&fake).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), asked)
+            .await
+            .expect("the query reached the target");
+        assert_eq!(queries(&fake), ["cd -- '/home/u' || exit 125; /bin/units"]);
+        let rows: Vec<String> = server
+            .db_repository()
+            .list_logs()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|l| l.user_id == luka && l.log_type == EventKind::Command)
+            .map(|l| l.detail)
+            .filter(|d| d.contains("command_ran") || d.contains("command_denied"))
+            .collect();
+        assert!(rows.is_empty(), "{rows:?}");
+        screen.ctrl_c().await;
+        screen.at_prompt(&prompt).await;
+
+        // A literal beside a query: the menu waits for the answer, then
+        // shows both.
+        screen.text.clear();
+        screen.channel.data(&b"dff \t"[..]).await.unwrap();
+        screen.until("asdf").await;
+        screen.until("-h").await;
+        screen.ctrl_c().await;
+        screen.at_prompt(&prompt).await;
+
+        // Typed into the literal after a mixed word's second slot, Tab
+        // finishes the word — and offers neither the first slot's answer
+        // nor the other template's `-h`, which matches nothing of it.
+        screen.text.clear();
+        screen
+            .channel
+            .data(&b"dummy asdf/etc/dd/\t"[..])
+            .await
+            .unwrap();
+        screen.until("asdf/etc/dd/sys").await;
+        assert!(!screen.text.contains("-h"), "{:?}", screen.text);
+        screen.ctrl_c().await;
+        screen.at_prompt(&prompt).await;
+
+        // A set saved while the prompt sat open is what the next Tab
+        // completes from, with no line run in between.
+        let mut set = server
+            .db_repository()
+            .list_command_sets(true)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "ops")
+            .unwrap();
+        set.config = COMPLETION_CONFIG.replace(
+            "\"complete\":{\"p\":\"echo asdf\"}",
+            "\"complete\":{\"p\":\"echo asdf\",\"q\":\"echo 1234\"}",
+        );
+        assert!(set.config.contains("echo 1234"));
+        server
+            .db_repository()
+            .update_command_set(command_set::ActiveModel {
+                id: Set(set.id),
+                name: Set(set.name),
+                config: Set(set.config),
+                is_active: Set(true),
+                updated_by: Set(set.updated_by),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        server.reload_policies().await.unwrap();
+        fake.complete
+            .lock()
+            .unwrap()
+            .insert("echo 1234".to_owned(), "1234\n".to_owned());
+        screen.text.clear();
+        screen.channel.data(&b"dff -h \t"[..]).await.unwrap();
+        screen.until("1234").await;
+        screen.ctrl_c().await;
+        screen.at_prompt(&prompt).await;
+
+        // `cd` + Tab lists the directory, asked for once however many Tabs.
+        screen.text.clear();
+        screen.channel.data(&b"cd \t"[..]).await.unwrap();
+        screen.until("notes.txt").await;
+        // The two `complete` queries above, then the listing.
+        let asked = async {
+            while queries(&fake).len() < 5 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), asked)
+            .await
+            .expect("the listing reached the target");
+        screen.channel.data(&b"\t"[..]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            queries(&fake),
+            [
+                "cd -- '/home/u' || exit 125; /bin/units",
+                "cd -- '/home/u' || exit 125; echo asdf",
+                "cd -- '/home/u' || exit 125; echo zz",
+                "cd -- '/home/u' || exit 125; echo 1234",
+                "cd -- '/home/u' || exit 125; ls -1Ap",
+            ]
+        );
+        screen.ctrl_c().await;
+        screen.at_prompt(&prompt).await;
+
+        // The listing is the visit's: the next prompt's Tab finds it
+        // answered, and nothing new reaches the target.
+        screen.ctrl_c().await;
+        screen.at_prompt(&prompt).await;
+        screen.text.clear();
+        screen.channel.data(&b"cd \t"[..]).await.unwrap();
+        screen.until("notes.txt").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(queries(&fake).len(), 5, "{:?}", queries(&fake));
+        screen.ctrl_c().await;
+        screen.at_prompt(&prompt).await;
+        screen.ctrl_d().await;
+        screen.until("> ").await;
+        screen.ctrl_d().await;
+        screen.until_closed().await;
     }
 }

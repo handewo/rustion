@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use regex::RegexSet;
 use serde::Deserialize;
 
-use super::{Command, ConfigError, ExecError, Registry, Rejection, lex};
+use super::{Command, ConfigError, ExecError, Expectation, Registry, Rejection, lex};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +55,36 @@ struct CommandConfig {
     /// binding user only. (`become` is a Rust keyword, hence the rename.)
     #[serde(default, rename = "become")]
     becomes: Vec<String>,
+    /// How tab completion finds a placeholder's candidates on the target: a
+    /// shell command for every placeholder, or one per placeholder id.
+    #[serde(default)]
+    complete: Option<CompleteConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CompleteConfig {
+    All(String),
+    ById(BTreeMap<String, String>),
+}
+
+/// A command's `complete`: what to run on the target to list a
+/// placeholder's candidates, by placeholder id.
+#[derive(Debug, Default)]
+pub struct Completion {
+    default: Option<String>,
+    by_id: BTreeMap<String, String>,
+}
+
+impl Completion {
+    /// The command listing the candidates of the placeholder with this id,
+    /// or the command's default; `None` when it has none.
+    pub fn for_slot(&self, id: &str) -> Option<&str> {
+        self.by_id
+            .get(id)
+            .or(self.default.as_ref())
+            .map(String::as_str)
+    }
 }
 
 /// Names the limited shell answers itself. A command set cannot define them.
@@ -77,6 +107,7 @@ struct Entry {
     pipeout: bool,
     /// The users the command may run as; empty means the binding user only.
     becomes: Vec<String>,
+    completion: Completion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +223,17 @@ pub(crate) fn is_valid_user(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
+/// A `complete` command is one line, run on the target as written.
+fn check_complete(alias: &str, key: &str, command: &str) -> Result<(), ConfigError> {
+    if command.trim().is_empty() || command.contains(['\n', '\r']) || command.len() > MAX_LINE_LEN {
+        return Err(ConfigError::InvalidComplete {
+            alias: alias.to_owned(),
+            key: key.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl Policy {
     pub fn from_json(src: &str) -> Result<Self, ConfigError> {
         let config: Config = serde_json::from_str(src)?;
@@ -232,6 +274,34 @@ impl Policy {
                 alias: c.alias.clone(),
                 source,
             })?;
+            let completion: Completion = match c.complete {
+                None => Completion::default(),
+                Some(CompleteConfig::All(command)) => {
+                    check_complete(&c.alias, "*", &command)?;
+                    Completion {
+                        default: Some(command),
+                        by_id: BTreeMap::new(),
+                    }
+                }
+                Some(CompleteConfig::ById(by_id)) => {
+                    let ids = command.ids();
+                    let mut checked = BTreeMap::new();
+                    for (id, command) in by_id {
+                        check_complete(&c.alias, &id, &command)?;
+                        if id != "*" && !ids.contains(&id) {
+                            return Err(ConfigError::UnknownCompleteKey {
+                                alias: c.alias,
+                                key: id,
+                            });
+                        }
+                        checked.insert(id, command);
+                    }
+                    Completion {
+                        default: checked.remove("*"),
+                        by_id: checked,
+                    }
+                }
+            };
             let entry = Entry {
                 exec: c.exec,
                 command,
@@ -242,6 +312,7 @@ impl Policy {
                 pipein: c.pipein,
                 pipeout: c.pipeout,
                 becomes: c.becomes,
+                completion,
             };
             if commands.insert(c.alias.clone(), entry).is_some() {
                 return Err(ConfigError::DuplicateAlias(c.alias));
@@ -252,6 +323,23 @@ impl Policy {
             cd,
             cd_patterns: config.cd,
         })
+    }
+
+    /// What tab completion may offer as the next word of `alias` after the
+    /// typed words (those after the alias), and how to find a placeholder's
+    /// candidates. `None` for an alias this set does not define.
+    pub fn complete(
+        &self,
+        alias: &str,
+        typed: &[&str],
+        partial: &str,
+        pwd: &str,
+    ) -> Option<(Vec<Expectation>, &Completion)> {
+        let entry = self.commands.get(alias)?;
+        Some((
+            entry.command.complete(typed, partial, pwd),
+            &entry.completion,
+        ))
     }
 
     /// The aliases this set defines, in no particular order.
@@ -349,6 +437,201 @@ mod tests {
 
     fn one(command: Value) -> Policy {
         load(json!({ "commands": [command] }))
+    }
+
+    fn one_command(command: Value) -> Value {
+        json!({ "commands": [command] })
+    }
+
+    /// What `complete` offers after the typed words: `lit:`, `slot:` or
+    /// `opt:`, as [`Template::next_words`] spells them.
+    fn next(policy: &Policy, alias: &str, typed: &[&str]) -> Vec<String> {
+        next_typed(policy, alias, typed, "")
+    }
+
+    /// [`next`] with the word being typed, when one is.
+    fn next_typed(policy: &Policy, alias: &str, typed: &[&str], partial: &str) -> Vec<String> {
+        policy
+            .complete(alias, typed, partial, "/")
+            .map(|(expectations, _)| {
+                expectations
+                    .into_iter()
+                    .map(|e| match e {
+                        Expectation::Next(n) => n.show(),
+                        Expectation::Option(o) => format!("opt:{o}"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A mixed word typed whole — `user-1001.slice` for `user-{{digit}}.slice`
+    /// — is done with: what follows is offered (`Next::After`), not its own
+    /// slot again.
+    #[test]
+    fn a_mixed_word_typed_whole_offers_what_follows_it() {
+        let policy = one(json!({
+            "exec": "/usr/bin/systemctl {{args}}", "alias": "set_memory",
+            "argsList": ["set-property user-{{digit:UID::uid}}.slice MemoryHigh={{name:SIZE}}"],
+            "complete": {"uid":"true"},
+        }));
+        assert_eq!(
+            next_typed(
+                &policy,
+                "set_memory",
+                &["set-property", "user-1001.slice"],
+                ""
+            ),
+            ["inline:MemoryHigh=|"]
+        );
+        // The same word as the one being typed: what follows is `after:` it,
+        // placed after the word, replacing nothing of it.
+        assert_eq!(
+            next_typed(&policy, "set_memory", &["set-property"], "user-1001.slice"),
+            ["after:inline:MemoryHigh=|"]
+        );
+        // Half typed, the slot is still the one to come, beside the literal
+        // finishing the word.
+        assert_eq!(
+            next_typed(&policy, "set_memory", &["set-property"], "user-1001.sli"),
+            ["inline:user-|.slice", "lit:user-1001.slice"]
+        );
+        assert_eq!(
+            next_typed(&policy, "set_memory", &["set-property"], "user-100"),
+            ["inline:user-|.slice"]
+        );
+    }
+
+    #[test]
+    fn complete_offers_the_next_words_and_the_options() {
+        let policy = one(json!({
+            "exec": "/usr/bin/systemctl {{args}}", "alias": "systemctl",
+            "argsList": ["show {{name}}", "restart {{name}}", "status {{name}}"],
+            "options": ["--user"],
+        }));
+        assert_eq!(
+            next(&policy, "systemctl", &[]),
+            ["lit:show", "lit:restart", "lit:status", "opt:--user"]
+        );
+        assert_eq!(
+            next(&policy, "systemctl", &["show"]),
+            ["slot:", "opt:--user"]
+        );
+        // An option typed where one may stand.
+        assert_eq!(
+            next(&policy, "systemctl", &["--user"]),
+            ["lit:show", "lit:restart", "lit:status"]
+        );
+        // A slot that took its word leaves the end, where an option may still stand.
+        assert_eq!(next(&policy, "systemctl", &["show", "ab"]), ["opt:--user"]);
+        // Each option once.
+        assert!(next(&policy, "systemctl", &["show", "--user", "ab"]).is_empty());
+        // Matching nothing.
+        assert!(next(&policy, "systemctl", &["show", "ab", "cd"]).is_empty());
+        assert!(policy.complete("nope", &[], "", "/").is_none());
+        // Options only where a template reaches: a command taking no arguments
+        // takes none, however many it lists.
+        let bare = one(json!({ "exec": "x {{args}}", "alias": "x", "options": ["-h"] }));
+        assert!(next(&bare, "x", &[]).is_empty());
+        let opts =
+            one(json!({ "exec": "x {{args}}", "alias": "x", "argsList": [""], "options": ["-h"] }));
+        assert_eq!(next(&opts, "x", &[]), ["opt:-h"]);
+        assert!(next(&opts, "x", &["a"]).is_empty());
+    }
+
+    #[test]
+    fn a_literal_is_offered_only_when_it_matches_the_word_typed() {
+        let policy = one(json!({
+            "exec": "/usr/bin/dummy {{args}}", "alias": "dummy",
+            "argsList": ["{{name:NAME::p}}/etc/{{name:conf}}/sys", "-h {{name:NAME::q}}"],
+        }));
+        // Nothing typed: the first slot's word and the option-like literal.
+        assert_eq!(next(&policy, "dummy", &[]), ["inline:|/etc/", "lit:-h"]);
+        // A word under way matches nothing of `-h`: only the slot it leads to.
+        assert_eq!(
+            next_typed(&policy, "dummy", &[], "asdf/etc/"),
+            ["inline:|/etc/", "inline:asdf/etc/|/sys"]
+        );
+        assert_eq!(
+            next_typed(&policy, "dummy", &[], "asdf/etc/as"),
+            ["inline:|/etc/", "inline:asdf/etc/|/sys"]
+        );
+        // The first slot alone; its candidates are let through nothing of `x/etc/as`.
+        assert_eq!(
+            next_typed(&policy, "dummy", &[], "x/etc/as"),
+            ["inline:|/etc/"]
+        );
+        // The literal's own prefix is offered, beside the slot as ever.
+        assert_eq!(
+            next_typed(&policy, "dummy", &[], "-"),
+            ["inline:|/etc/", "lit:-h"]
+        );
+    }
+
+    #[test]
+    fn complete_key_is_validated() {
+        one(
+            json!({ "exec": "x {{args}}", "alias": "x", "argsList": ["{{name:::u}}"],
+                    "complete": "ls" }),
+        );
+        one(
+            json!({ "exec": "x {{args}}", "alias": "x", "argsList": ["{{name:::u}}"],
+                    "complete": {"u": "ls", "*": "ls -A"} }),
+        );
+        for complete in [
+            json!(""),
+            json!("a\nb"),
+            json!("  "),
+            json!({"u": ""}),
+            json!({"*": "a\nb"}),
+        ] {
+            let err = load_err(json!({ "commands": [
+                { "exec": "x {{args}}", "alias": "x", "argsList": ["{{name:::u}}"], "complete": complete }
+            ]}));
+            assert!(
+                matches!(err, ConfigError::InvalidComplete { ref alias, .. } if alias == "x"),
+                "{err:?}"
+            );
+        }
+        assert!(matches!(
+            load_err(json!({ "commands": [
+                { "exec": "x {{args}}", "alias": "x", "argsList": ["{{name:::u}}"], "complete": {"v": "ls"} }
+            ]})),
+            ConfigError::UnknownCompleteKey { alias, key } if alias == "x" && key == "v"
+        ));
+        // Still an unknown command key.
+        assert!(matches!(
+            load_err(one_command(
+                json!({ "exec": "x", "alias": "x", "complet": "ls" })
+            )),
+            ConfigError::Json(_)
+        ));
+    }
+
+    #[test]
+    fn complete_finds_its_placeholder_by_id() {
+        let policy = one(json!({
+            "exec": "/usr/bin/systemctl {{args}}", "alias": "systemctl",
+            "argsList": ["show {{name:unit::unit}}", "status {{name}}"],
+            "complete": {"unit": "units", "*": "all"},
+        }));
+        let (_, completion) = policy.complete("systemctl", &["show"], "", "/").unwrap();
+        assert_eq!(completion.for_slot("unit"), Some("units"));
+        // No id: the default.
+        let (_, completion) = policy.complete("systemctl", &["status"], "", "/").unwrap();
+        assert_eq!(completion.for_slot(""), Some("all"));
+        assert_eq!(completion.for_slot("other"), Some("all"));
+        // A string is every placeholder's.
+        let all = one(json!({
+            "exec": "x {{args}}", "alias": "x", "argsList": ["{{name:::a}} {{name:::b}}"], "complete": "ls",
+        }));
+        let (_, completion) = all.complete("x", &[], "", "/").unwrap();
+        assert_eq!(completion.for_slot("a"), Some("ls"));
+        assert_eq!(completion.for_slot("b"), Some("ls"));
+        // None: nothing names a command.
+        let bare = one(json!({ "exec": "x", "alias": "x" }));
+        let (_, completion) = bare.complete("x", &[], "", "/").unwrap();
+        assert_eq!(completion.for_slot(""), None);
     }
 
     #[test]

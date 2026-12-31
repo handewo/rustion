@@ -35,6 +35,7 @@ use crate::database::service::DatabaseService;
 use base64::{Engine as _, engine::general_purpose};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::RwLock;
 
 type PinBoxStream<'a> = Pin<
@@ -56,9 +57,18 @@ pub struct BastionServer {
     /// The role graphs and policies `enforce` reads, held in memory. See
     /// [`casbin::Snapshot`] for when it is reloaded.
     snapshot: Arc<RwLock<casbin::Snapshot>>,
+    /// Changes at every swap of `snapshot`. A limited-shell prompt that
+    /// reads the sets once compares it to know when to read them again.
+    policies_id: Arc<AtomicU64>,
     /// The commands running, for `rjobs` and `rkill` from any of a user's
     /// sessions.
     jobs: RunningJobs,
+}
+
+/// Said after the policy snapshot was swapped: a prompt that read the
+/// command sets under the old one reads them again.
+fn policies_swapped(policies_id: &AtomicU64) {
+    policies_id.fetch_add(1, Ordering::SeqCst);
 }
 
 impl Server for BastionServer {
@@ -137,13 +147,15 @@ impl BastionServer {
         });
 
         let snapshot = Arc::new(RwLock::new(load_snapshot(database.repository()).await?));
+        let policies_id = Arc::new(AtomicU64::new(0));
         // Changes the admin TUI makes reload the snapshot as they are made.
         // The timer is for changes this process does not make: another rustion
         // on the same database, or SQL run by hand. See
         // `Config::policy_reload_interval`; zero is off.
         let every = config.policy_reload_interval;
         if !every.is_zero() {
-            let (database, snapshot) = (database.clone(), snapshot.clone());
+            let (database, snapshot, policies_id) =
+                (database.clone(), snapshot.clone(), policies_id.clone());
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(every);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -152,7 +164,10 @@ impl BastionServer {
                 loop {
                     tick.tick().await;
                     match load_snapshot(database.repository()).await {
-                        Ok(s) => *snapshot.write().await = s,
+                        Ok(s) => {
+                            *snapshot.write().await = s;
+                            policies_swapped(&policies_id);
+                        }
                         Err(e) => warn!("Periodic policy reload failed, keeping the last: {}", e),
                     }
                 }
@@ -172,6 +187,7 @@ impl BastionServer {
             client_user_pool,
             connection_pool,
             snapshot,
+            policies_id,
             jobs: RunningJobs::default(),
         })
     }
@@ -699,7 +715,12 @@ impl super::HandlerBackend for BastionServer {
     async fn reload_policies(&self) -> Result<(), ServerError> {
         let snapshot = load_snapshot(self.database.repository()).await?;
         *self.snapshot.write().await = snapshot;
+        policies_swapped(&self.policies_id);
         Ok(())
+    }
+
+    fn policies_id(&self) -> u64 {
+        self.policies_id.load(Ordering::SeqCst)
     }
 
     fn encrypt_plain_text(&self, text: &str) -> Result<String, ServerError> {

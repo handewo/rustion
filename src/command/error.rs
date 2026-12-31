@@ -113,6 +113,12 @@ pub enum ConfigError {
     /// terminal, and only when a user typed it.
     #[error("command `{0}`: `pty` cannot be combined with pipeline")]
     PtyWithPipe(String),
+    /// A `complete` command is one non-empty line.
+    #[error("command `{alias}`: invalid `complete` for `{key}`")]
+    InvalidComplete { alias: String, key: String },
+    /// A `complete` key is a placeholder's id, or `*`.
+    #[error("command `{alias}`: `complete` names `{key}`, which no placeholder has as its id")]
+    UnknownCompleteKey { alias: String, key: String },
 }
 
 /// Why a user's line was refused.

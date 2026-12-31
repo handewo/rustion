@@ -8,6 +8,10 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexSet};
+use regex_automata::nfa::thompson::{NFA, State};
+use regex_automata::util::look::Look;
+use regex_automata::util::primitives::StateID;
+use regex_syntax::hir::{Class, Hir, HirKind};
 
 use super::RegistryError;
 
@@ -19,8 +23,43 @@ const BUILTIN: &[&str] = &[
 /// Admin-defined types: path whitelists and custom regex types.
 #[derive(Debug, Clone)]
 pub struct Registry {
-    paths: RegexSet,
+    paths: Paths,
     custom: HashMap<String, Custom>,
+}
+
+/// The admin's `paths` for a set: what a whole `{{path}}` word must match,
+/// and the same patterns as one automaton, for whether a directory is on
+/// the way to a match ([`Kind::leads_to`]).
+#[derive(Clone)]
+pub struct Paths {
+    allowed: RegexSet,
+    /// `None` when the automaton could not be built from a pattern the
+    /// `RegexSet` took: then nothing is on the way, and whole matches alone
+    /// are offered.
+    way: Option<NFA>,
+}
+
+impl std::fmt::Debug for Paths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Paths")
+            .field("allowed", &self.allowed)
+            .field("way", &self.way.is_some())
+            .finish()
+    }
+}
+
+impl Paths {
+    /// Every pattern anchored on both ends.
+    fn new<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<Self, regex::Error> {
+        let anchored: Vec<String> = paths.into_iter().map(|p| format!("^(?:{p})$")).collect();
+        let allowed = RegexSet::new(&anchored)?;
+        let way = NFA::new_many(&anchored).ok();
+        Ok(Self { allowed, way })
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        self.allowed.is_match(text)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -30,12 +69,67 @@ pub struct Custom {
     prefix: Regex,
     /// `^(?:re)$`, used when the placeholder is the whole word.
     full: Regex,
+    /// What Tab may offer for it with no `complete`: the literals of an
+    /// alternation of literals (`a|b|c`), else nothing.
+    words: Vec<String>,
+}
+
+/// The words a regex is: one literal, a small class, or an alternation of
+/// those (`a|b|c`); anything with a repeat or a group has none to list.
+fn literal_alternation(pattern: &str) -> Vec<String> {
+    let hir = match regex_syntax::parse(pattern) {
+        Ok(hir) => hir,
+        Err(_) => return Vec::new(),
+    };
+    words_of(&hir).unwrap_or_default()
+}
+
+/// The most a class may enumerate to, `a|b|c` being the class `a..c` once
+/// parsed; `[a-z]` is not listed.
+const MAX_CLASS_WORDS: usize = 16;
+
+/// The words an HIR node is: a literal, a small class (one word a character),
+/// or an alternation of those; `None` for anything with a repeat or a group.
+fn words_of(hir: &Hir) -> Option<Vec<String>> {
+    match hir.kind() {
+        HirKind::Literal(lit) => vec![String::from_utf8(lit.0.to_vec()).ok()?].into(),
+        HirKind::Class(Class::Unicode(class)) => {
+            let chars: Vec<char> = class
+                .ranges()
+                .iter()
+                .flat_map(|r| r.start()..=r.end())
+                .collect();
+            (chars.len() <= MAX_CLASS_WORDS).then(|| chars.iter().map(|c| c.to_string()).collect())
+        }
+        HirKind::Alternation(arms) => arms
+            .iter()
+            .map(words_of)
+            .collect::<Option<Vec<_>>>()
+            .map(|arms| arms.concat()),
+        // `ab[123]`: each part's words, one after the other — their product.
+        HirKind::Concat(parts) => parts
+            .iter()
+            .map(words_of)
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .try_fold(vec![String::new()], |so_far, part| {
+                let next: Vec<String> = so_far
+                    .iter()
+                    .flat_map(|word| part.iter().map(move |p| format!("{word}{p}")))
+                    .collect();
+                (next.len() <= MAX_CLASS_WORDS).then_some(next)
+            }),
+        _ => None,
+    }
 }
 
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            paths: RegexSet::empty(),
+            paths: Paths {
+                allowed: RegexSet::empty(),
+                way: None,
+            },
             custom: HashMap::new(),
         }
     }
@@ -48,8 +142,7 @@ impl Registry {
         paths: impl IntoIterator<Item = &'a str>,
         custom: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self, RegistryError> {
-        let paths = RegexSet::new(paths.into_iter().map(|p| format!("^(?:{p})$")))
-            .map_err(RegistryError::PathRegex)?;
+        let paths = Paths::new(paths).map_err(RegistryError::PathRegex)?;
         let mut types = HashMap::new();
         for (name, pattern) in custom {
             let well_formed = !name.is_empty()
@@ -72,6 +165,7 @@ impl Registry {
                 name: name.to_owned(),
                 prefix: compile(format!("^(?:{pattern})"))?,
                 full: compile(format!("^(?:{pattern})$"))?,
+                words: literal_alternation(pattern),
             };
             types.insert(name.to_owned(), custom);
         }
@@ -95,7 +189,7 @@ pub enum Kind {
     Text,
     Any,
     /// A path matching one of the admin's path regexes.
-    Path(RegexSet),
+    Path(Paths),
     /// Any well-formed absolute path.
     AnyPath,
     Custom(Custom),
@@ -148,6 +242,15 @@ impl Kind {
         }
     }
 
+    /// What Tab may offer for a custom type with no `complete`: the
+    /// literals of an alternation of literals (`a|b|c`); empty for the rest.
+    pub fn words(&self) -> &[String] {
+        match self {
+            Self::Custom(c) => &c.words,
+            _ => &[],
+        }
+    }
+
     /// Does the whole word belong to this type?
     pub fn matches(&self, word: &str, pwd: &str) -> bool {
         match self {
@@ -166,8 +269,21 @@ impl Kind {
         }
     }
 
-    /// Length of the longest non-empty prefix of `s` belonging to this type.
-    /// Only meaningful for inline types.
+    /// For `{{path}}`: is `path` (normalized) on the way to something the
+    /// admin allows — can some word beginning with it match? `/etc/` for
+    /// `/etc/passwd`, `/var/lo` for `/var/log/.*`, `/home/` for
+    /// `/[a-z0-9]+/a.out`. Tab completion offers such a name so the user
+    /// can reach what matches; what matches is still `matches`' word. The
+    /// patterns' automaton answers ([`on_the_way`]), not a reading of their
+    /// text, so any regex is covered. A name spelled past what every
+    /// pattern can take is not on the way: `/etc/passwd-` for `/etc/passwd`.
+    pub fn leads_to(&self, path: &str) -> bool {
+        let Self::Path(paths) = self else {
+            return false;
+        };
+        !path.is_empty() && paths.way.as_ref().is_some_and(|nfa| on_the_way(nfa, path))
+    }
+
     pub fn prefix_len(&self, s: &str) -> Option<usize> {
         if let Self::Custom(c) = self {
             return c
@@ -359,9 +475,179 @@ pub fn normalize(pwd: &str, word: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// Whether some word beginning with `path` matches: the automaton is run
+/// over `path`'s bytes — a `^` satisfied at its start alone, a `$` not
+/// yet — and from the states it reaches, a match must be reachable: over
+/// the transitions that take no byte, a `$` satisfied now that the word
+/// could end, or any byte a range takes, as the rest of the word is ours
+/// to choose. A word-boundary assertion is taken as satisfiable, since
+/// the byte after it is chosen too.
+fn on_the_way(nfa: &NFA, path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut at = 0;
+    let mut current = vec![nfa.start_anchored()];
+    close(nfa, &mut current, bytes, at);
+    for &byte in bytes {
+        let mut next = Vec::new();
+        for id in &current {
+            match nfa.state(*id) {
+                State::ByteRange { trans } if trans.start <= byte && byte <= trans.end => {
+                    push(&mut next, trans.next);
+                }
+                State::Sparse(sparse) => next.extend(
+                    sparse
+                        .transitions
+                        .iter()
+                        .filter(|t| t.start <= byte && byte <= t.end)
+                        .map(|t| t.next),
+                ),
+                State::Dense(dense) => {
+                    // By byte, `ZERO` for none.
+                    let target = dense.transitions[byte as usize];
+                    if target != StateID::ZERO {
+                        push(&mut next, target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if next.is_empty() {
+            return false;
+        }
+        at += 1;
+        close(nfa, &mut next, bytes, at);
+        current = next;
+    }
+    reachable(nfa, current, bytes)
+}
+
+/// The states one step from `current` that take no byte: unions, captures
+/// and the assertions that hold at `at` — `^` at the word's start, `$`
+/// once it ends. Word boundaries are taken as holding: what follows is
+/// chosen.
+fn close(nfa: &NFA, current: &mut Vec<StateID>, path: &[u8], at: usize) {
+    let mut i = 0;
+    while i < current.len() {
+        let id = current[i];
+        i += 1;
+        match nfa.state(id) {
+            State::Union { alternates } => alternates.iter().for_each(|a| push(current, *a)),
+            State::BinaryUnion { alt1, alt2 } => {
+                push(current, *alt1);
+                push(current, *alt2);
+            }
+            State::Capture { next, .. } => push(current, *next),
+            State::Look { look, next } if holds(*look, path, at) => {
+                push(current, *next);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Does the assertion hold at `at` of `path`?
+fn holds(look: Look, path: &[u8], at: usize) -> bool {
+    match look {
+        Look::Start => at == 0,
+        Look::End => at == path.len(),
+        Look::StartLF => at == 0 || path[at - 1] == b'\n',
+        Look::EndLF => at == path.len() || path[at] == b'\n',
+        Look::StartCRLF => at == 0 || path[at - 1] == b'\n' || path[at - 1] == b'\r',
+        Look::EndCRLF => at == path.len() || matches!(path[at], b'\n' | b'\r'),
+        // The byte on either side is ours to choose.
+        _ => true,
+    }
+}
+
+/// Is a match reachable from `current` — now that the word may end — over
+/// transitions taking no byte, or any byte a range takes?
+fn reachable(nfa: &NFA, current: Vec<StateID>, path: &[u8]) -> bool {
+    let mut seen: Vec<StateID> = current.clone();
+    let mut stack = current;
+    while let Some(id) = stack.pop() {
+        let mut visit = |next: StateID| {
+            if !seen.contains(&next) {
+                seen.push(next);
+                stack.push(next);
+            }
+        };
+        match nfa.state(id) {
+            State::Match { .. } => return true,
+            State::Fail => {}
+            State::ByteRange { trans } => visit(trans.next),
+            State::Sparse(sparse) => sparse.transitions.iter().for_each(|t| visit(t.next)),
+            State::Dense(dense) => dense
+                .transitions
+                .iter()
+                .filter(|n| **n != StateID::ZERO)
+                .for_each(|n| visit(*n)),
+            State::Union { alternates } => alternates.iter().for_each(|a| visit(*a)),
+            State::BinaryUnion { alt1, alt2 } => {
+                visit(*alt1);
+                visit(*alt2);
+            }
+            State::Capture { next, .. } => visit(*next),
+            State::Look { look, next } => {
+                if holds(*look, path, path.len()) {
+                    visit(*next);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A state once, at most.
+fn push(states: &mut Vec<StateID>, next: StateID) {
+    if !states.contains(&next) {
+        states.push(next);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A custom type that is an alternation of literals — `a|b|c` — has
+    /// those for Tab's candidates; anything with a class or a repeat has none.
+    #[test]
+    fn a_custom_type_of_literals_offers_them() {
+        let registry = Registry::new(
+            [],
+            [
+                ("ops", "a|b|c"),
+                ("one", "x"),
+                ("three", "ab[123]"),
+                ("rthree", "[123]ab"),
+                ("ten", "ab[0-9]"),
+                ("wide", "ab[a-z]"),
+                ("class", "[ab]"),
+                ("repeat", "ab*"),
+                ("mixed", "a|[bc]"),
+                ("big", "[a-z]"),
+                ("group", "(ab)+"),
+            ],
+        )
+        .unwrap();
+        let words = |t: &str| Kind::resolve(t, &registry).unwrap().words().to_vec();
+        assert_eq!(words("ops"), ["a", "b", "c"]);
+        assert_eq!(words("one"), ["x"]);
+        assert_eq!(words("class"), ["a", "b"]);
+        assert_eq!(words("three"), ["ab1", "ab2", "ab3"]);
+        assert_eq!(words("rthree"), ["1ab", "2ab", "3ab"]);
+        assert_eq!(
+            words("ten"),
+            [
+                "ab0", "ab1", "ab2", "ab3", "ab4", "ab5", "ab6", "ab7", "ab8", "ab9"
+            ]
+        );
+        assert_eq!(words("wide"), Vec::<String>::new());
+        assert_eq!(words("mixed"), ["a", "b", "c"]);
+        assert_eq!(words("big"), Vec::<String>::new());
+        assert_eq!(words("repeat"), Vec::<String>::new());
+        assert_eq!(words("group"), Vec::<String>::new());
+        assert_eq!(Kind::Name.words(), Vec::<String>::new());
+    }
 
     #[test]
     fn prefix_is_longest_valid() {
@@ -377,6 +663,60 @@ mod tests {
         assert_eq!(normalize("/etc", "fstab"), "/etc/fstab");
         assert_eq!(normalize("/etc", "/etc/fstab/../shadow"), "/etc/shadow");
         assert_eq!(normalize("/etc", "../../.."), "/");
+    }
+
+    #[test]
+    fn a_path_kind_offers_the_directories_on_the_way() {
+        let k = Kind::resolve(
+            "path",
+            &Registry::new(["/etc/passwd", "/var/log/.*"], []).unwrap(),
+        )
+        .unwrap();
+        assert!(k.leads_to("/etc/"));
+        assert!(k.leads_to("/var/lo"));
+        assert!(k.leads_to("/var/log"));
+        assert!(k.leads_to("/etc/passwd"));
+        // Spelled past the literal: a match's business, not the way's.
+        assert!(!k.leads_to("/etc/passwd-"));
+        assert!(!k.leads_to("/home/"));
+        assert!(!k.leads_to(""));
+        // A group of alternatives spells each one's beginning out.
+        let either = Kind::resolve(
+            "path",
+            &Registry::new(["(/etc/group|/opt/group)"], []).unwrap(),
+        )
+        .unwrap();
+        assert!(either.leads_to("/etc/"));
+        assert!(either.leads_to("/opt/gr"));
+        assert!(either.leads_to("/etc/group"));
+        assert!(!either.leads_to("/home/"));
+        assert!(!either.leads_to("/root/x"));
+        // The automaton, not the pattern's text: a class spells nothing out
+        // to a reader, yet `/home/` can lead to `/home/u/a.out`.
+        let classes =
+            Kind::resolve("path", &Registry::new(["/[a-z0-9]+/a.out"], []).unwrap()).unwrap();
+        assert!(classes.leads_to("/"));
+        assert!(classes.leads_to("/home/"));
+        assert!(
+            classes.leads_to("/a/"),
+            "one component, still to spell `a.out`"
+        );
+        assert!(!classes.leads_to("/Home/"), "the class has no `H`");
+        assert!(!classes.leads_to("/etc/passwd"), "two components");
+        assert!(classes.leads_to("/home/a.ou"), "still to type");
+        assert!(!classes.leads_to("/home/a.out/x"), "past the match");
+        assert!(classes.leads_to("/etc/a.out"));
+        // Any word beginning with the path: a file may be on the way too.
+        let any = Kind::resolve("path", &Registry::new(["([^ ]+)/x"], []).unwrap()).unwrap();
+        assert!(any.leads_to("/home/"));
+        assert!(any.leads_to("/home/.bash_history"));
+        // Still on the way: `/x` completes it, `[^ ]+` taking `/y` too.
+        assert!(any.leads_to("/home/.bash_history/y"));
+        let all = Kind::resolve("path", &Registry::new([".*"], []).unwrap()).unwrap();
+        assert!(all.leads_to("/home/.bash_history"));
+        assert!(!all.leads_to(""));
+        // Not a `{{path}}`: nothing is on the way.
+        assert!(!Kind::AnyPath.leads_to("/etc/"));
     }
 
     #[test]

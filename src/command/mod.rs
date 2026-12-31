@@ -28,6 +28,7 @@ pub use error::{
 };
 pub use kind::Registry;
 pub use policy::{Approved, MAX_LINE_LEN, Policy};
+use template::Next;
 pub use template::Template;
 
 /// The allowed argument shapes of one command.
@@ -35,6 +36,13 @@ pub use template::Template;
 pub struct Command {
     templates: Vec<Template>,
     options: Vec<String>,
+}
+
+/// One thing tab completion may offer for the next word.
+#[derive(Debug, Clone)]
+pub(crate) enum Expectation {
+    Next(template::Next),
+    Option(String),
 }
 
 /// A successful match.
@@ -79,6 +87,55 @@ impl Command {
 
     pub fn options(&self) -> &[String] {
         &self.options
+    }
+
+    /// What tab completion may offer as the next word after `typed`: the
+    /// words each template can reach from there, and the options, when any
+    /// template reaches a word boundary at all. Empty when `typed` matches
+    /// nothing.
+    pub(crate) fn complete(&self, typed: &[&str], partial: &str, pwd: &str) -> Vec<Expectation> {
+        let mut out: Vec<Expectation> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut boundary = false;
+        for template in &self.templates {
+            let Some(next) = template.next_words(typed, partial, &self.options, pwd) else {
+                continue;
+            };
+            boundary = true;
+            for next in next {
+                // A literal is a whole word to type next; one that shares
+                // nothing with the word being typed is not offered beside it.
+                // A literal after a word typed whole is not under the word.
+                if let Next::Literal(literal) = &next
+                    && !literal.starts_with(partial)
+                {
+                    continue;
+                }
+                if seen.insert(next.key()) {
+                    out.push(Expectation::Next(next));
+                }
+            }
+        }
+        // Each option may be typed once, as `take_options` holds the line.
+        if boundary {
+            out.extend(
+                self.options
+                    .iter()
+                    .filter(|o| !typed.contains(&o.as_str()))
+                    .cloned()
+                    .map(Expectation::Option),
+            );
+        }
+        out
+    }
+
+    /// The ids of every placeholder, for checking a command's `complete`.
+    pub(crate) fn ids(&self) -> std::collections::BTreeSet<String> {
+        let mut ids = std::collections::BTreeSet::new();
+        for template in &self.templates {
+            ids.extend(template.ids());
+        }
+        ids
     }
 
     /// Checks the user's arguments (the words after the command name).

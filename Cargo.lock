@@ -3933,6 +3933,8 @@ dependencies = [
  "ratatui-textarea",
  "reedline",
  "regex",
+ "regex-automata 0.4.13",
+ "regex-syntax 0.8.5",
  "rgb",
  "russh",
  "russh-sftp",

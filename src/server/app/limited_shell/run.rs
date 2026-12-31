@@ -307,13 +307,22 @@ pub(crate) async fn query(
     channel: Channel<ru_client::Msg>,
     command: &str,
 ) -> Result<(Outcome, Vec<u8>, Vec<u8>), ServerError> {
+    query_within(channel, command, QUERY_TIMEOUT).await
+}
+
+/// [`query`] with its own deadline, for a caller that can wait less.
+pub(crate) async fn query_within(
+    channel: Channel<ru_client::Msg>,
+    command: &str,
+    timeout: Duration,
+) -> Result<(Outcome, Vec<u8>, Vec<u8>), ServerError> {
     let (mut read, write) = channel.split();
     write.exec(true, command).await?;
     write.eof().await?;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut outcome = Outcome::Closed;
-    let deadline = Instant::now() + QUERY_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         tokio::select! {
             msg = read.wait() => match msg {
